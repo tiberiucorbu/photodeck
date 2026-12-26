@@ -1,0 +1,26 @@
+[package]
+name = "photodeck-headless"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+photodeck-proto = { path = "../photodeck-proto" }
+photodeck-core = { path = "../photodeck-core", features = ["raw"] }
+rusqlite.workspace = true
+axum.workspace = true
+tower.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+clap.workspace = true
+jwalk.workspace = true
+notify.workspace = true
+rayon.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+blake3.workspace = true
+parking_lot.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image.workspace = true

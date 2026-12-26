@@ -1,0 +1,19 @@
+[package]
+name = "photodeck-core"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[features]
+default = []
+raw = ["dep:rawler"]
+
+[dependencies]
+photodeck-proto = { path = "../photodeck-proto" }
+image.workspace = true
+kamadak-exif.workspace = true
+fast_image_resize.workspace = true
+rawler = { workspace = true, optional = true }
+serde.workspace = true
+thiserror.workspace = true
+blake3.workspace = true

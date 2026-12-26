@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/photodeck-proto",
+    "crates/photodeck-core",
+    "crates/photodeck-headless",
+    "crates/photodeck-wasm",
+]
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+license-file = "LICENSE"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "tiff", "webp", "tga"] }
+kamadak-exif = "0.6"
+fast_image_resize = { version = "5", features = ["image"] }
+rawler = "0.8"
+rusqlite = { version = "0.35", features = ["bundled"] }
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "fs"] }
+clap = { version = "4", features = ["derive"] }
+jwalk = "0.8"
+notify = "8"
+rayon = "1.10"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+blake3 = "1.5"
+parking_lot = "0.12"
+futures-util = "0.3"

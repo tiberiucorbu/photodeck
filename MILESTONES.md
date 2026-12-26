@@ -1,0 +1,75 @@
+# PhotoDeck — Milestones & Iteration Roadmap
+
+PhotoDeck is built around one pure-Rust core (`photodeck-core`) serving **three target modes**:
+1. **Full Web (`photodeck-wasm` + FSA / Drag-Drop)** — open in browser, check/edit photos, close tab, zero install.
+2. **Desktop App (`photodeck-headless`)** — single self-contained binary with embedded UI (or thin native shell) for fast local photo libraries.
+3. **Headless Media Server / Potato (`photodeck-headless`)** — low-RAM stripped binary running on a Raspberry Pi, NAS, or old Linux box, browsed from any device on the LAN.
+
+---
+
+## Milestone 1 — Core Engine, Headless Daemon & Thin Web UI *(Done)*
+- Pure-Rust, OS/FS-free `photodeck-core` (EXIF orientation & metadata, SIMD Lanczos-3/Bilinear resize, 14 non-destructive `EditOp`s, RGB+Luma histogram, lossless `.photodeck.ini` sidecar parser/serializer).
+- `photodeck-proto` JSON-RPC request/response/event protocol.
+- Single-file `photodeck-headless` binary with embedded `ui/web/`, parallel `jwalk` scanner (~7–12 ms for 1k+ photos), live `notify` watcher, disk thumbnail cache (~1 ms hit), configurable RAM base-preview LRU (~35 ms live edits), and potato CLI flags (`--max-ram-bases`, `--preview-px`, `--bind`).
+- Zero-build browser-tab UI (`ui/web/`): watched folders, instant search, starred/edited filters, zoomable grid, 1-up viewer, Before/After compare (`Space`), 1:1 zoom, drag-to-crop overlay, Tuning/Effects tabs, Undo/Redo/Revert, live RGB histogram & EXIF inspector.
+- `photodeck-wasm` Rust crate (`wasm-bindgen` exports over `photodeck-core`).
+
+---
+
+## Milestone 2 — Scale, Culling & Modern Media *(Done)*
+Focus: make daily management of 10k–100k+ photo libraries effortless on both Desktop and Potato servers.
+
+- **Virtualized Grid in `ui/web/`** *(Done)*: Windowed DOM rendering so 50k–100k photo folders scroll at 60fps with minimal browser memory.
+- **Persistent SQLite Index (`photodeck-headless`)** *(Done)*: Bundled SQLite WAL database caching dimensions, EXIF dates, and BLAKE3 content hashes across restarts.
+- **Background Thumbnail Pre-Warming** *(Done)*: Low-priority background worker pre-generating missing disk thumbnails on startup (opt-out via `--no-prewarm`).
+- **Modern Formats** *(Done; HEIC/AVIF deferred)*:
+  - Camera **RAW** decoding (`rawler` — CR2/CR3/NEF/ARW/ORF/RAF/DNG with fast embedded preview extraction + full demosaic fallback).
+  - **Video support**: `ffmpeg` thumbnailing (with graceful placeholder fallback), HTTP Range `<video>` playback (`/api/media/{id}`), non-destructive trim (`vtrim`), and **Take Snapshot**.
+  - *Next up*: HEIC / AVIF decoding.
+- **Culling & Comparison** *(Done)*:
+  - **A/A & A/B Side-by-Side Compare** (Original vs Edited, or any two photos side-by-side).
+  - **Photo Tray (Hold Selection)**: Pin photos across folders (`Ctrl+H`) for batching, A/B compare, and export.
+  - **Batch Edit & Copy/Paste All Effects** (`Edit.batchApply`).
+  - **Duplicate Finder** (`Library.findDuplicates` — 2-stage size-collision + parallel BLAKE3 hash).
+- **Export & Safe Save** *(Done)*:
+  - **Export to Folder** (`Export.toFolder` — parallel `rayon` export to JPEG/PNG/WebP, optional resize, quality, sequential numbering, and text watermark).
+  - **Safe Baked Save & Restore** (`Export.saveBaked` / `Export.restoreOriginal` with automatic `.photodeck-originals/` backup).
+
+---
+
+## Milestone 3 — Full Web Mode ("Open, Check, Close, No Drama")
+Focus: zero-install static site hosted on GitHub Pages / personal website using `photodeck-wasm`.
+
+- **WASM Build & CI Pipeline**: Compile `photodeck-wasm` to `wasm32-unknown-unknown` with `simd128` + `wasm-bindgen` into `ui/web/pkg/`.
+- **Web Worker Pool**: Run `WasmPhoto` decode, filter pipeline, and thumbnailing off the main thread so UI stays responsive.
+- **Dual Transport Adapter in `ui/web/`**:
+  - Auto-detect live `photodeck-headless` daemon (`/ws`) vs standalone static hosting.
+  - In static mode: support **Drag & Drop**, **`<input type="file" multiple>`** (works on Firefox, Safari, and mobile), and **File System Access API (`showDirectoryPicker`)** on Chromium desktop with lazy per-folder loading (avoiding slow upfront recursive walks) + optional `.photodeck.ini` write-back.
+  - **Client-Side Download/Export**: Download edited photo(s) directly from WASM memory.
+- **Optional WASM Live-Scrub Accelerator in Daemon Mode**: When connected to `photodeck-headless`, optionally run `photodeck-wasm` on the already-fetched 1600px preview bitmap for 60fps slider dragging with zero server round-trips, syncing the final `EditOp` to the daemon on pointer-up.
+
+---
+
+## Milestone 4 — Editing Depth, Organization & Packaging
+Focus: timeless everyday features without legacy bloat.
+
+- **Editing Tools**:
+  - **Retouch (Healing / Clone Brush)** with per-stroke undo/redo stored in `.photodeck.ini`.
+  - **Red Eye** manual/auto correction.
+  - **Local Contrast / Clarity**, **Filtered B&W**, **Graduated Tint**, and **Soft Focus / Focal B&W**.
+  - **Non-destructive Text Overlay**.
+- **Organization**:
+  - **Virtual Albums**, **Tags & Quick Tags**, **Timeline View**, **Fullscreen Slideshow**, and **Adjust Photo Date/Time**.
+  - **Grid / Mosaic Collage Maker**.
+  - **Places Map** (offline/OSM Leaflet or MapLibre pins from local GPS EXIF — zero cloud tracking).
+- **Desktop & Cross-Platform Distribution**:
+  - Single-binary GitHub Releases for Linux (`x86_64` & `aarch64` musl), macOS (Apple Silicon + Intel), and Windows (`x86_64`).
+  - Optional `--open` flag to launch the default browser tab automatically on desktop double-click.
+  - Optional lightweight native desktop shell / quick viewer (talking to `photodeck-headless` over localhost/UDS) and Android Termux / WebView APK packaging.
+  - Responsive touch layout in `ui/web/` (swipe navigation, pinch-to-zoom, mobile toolbar) for phones browsing a LAN potato server.
+
+---
+
+## Milestone 5 — Optional Local-Only AI (Strictly Offline)
+- **Local Face Detection & People Albums**: Modern lightweight ONNX detection + embeddings (e.g., SCRFD + ArcFace via `ort` / `tract`), strictly opt-in, 100% local, with portable XMP `mwg-rs` region write-back.
+- **Local Semantic Search**: Optional offline CLIP/SigLIP image embeddings for natural-language search across private archives.

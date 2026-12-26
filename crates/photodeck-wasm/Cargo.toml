@@ -1,0 +1,16 @@
+[package]
+name = "photodeck-wasm"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+photodeck-proto = { path = "../photodeck-proto" }
+photodeck-core = { path = "../photodeck-core" }
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasm-bindgen = "0.2"
