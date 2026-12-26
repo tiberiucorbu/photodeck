@@ -70,10 +70,14 @@ crates/
 ui/
 └── web/                         # No-build Lit 2.8 ES modules (.mjs + import map), embedded in daemon & deployable statically
     ├── index.html               # Import map + <tc-photodeck>
-    ├── photodeck.mjs            # Modern dark-studio LitElement UI (<tc-photodeck>)
-    ├── transport.mjs            # Dual backend: DaemonBackend (HTTP POST + SSE) + WebLocalBackend (FSA / drag-drop)
-    ├── web-engine.mjs           # Auto-loads ./pkg/photodeck_wasm.js when present, Canvas 2D fallback otherwise
+    ├── photodeck.mjs            # Modern dark-studio LitElement UI (<tc-photodeck>) with responsive mobile layout & live-scrub
+    ├── transport.mjs            # Dual backend: DaemonBackend (HTTP POST + SSE) + WebLocalBackend (streaming FSA / drag-drop)
+    ├── web-cache.mjs            # IndexedDB handle/thumbnail cache + optional second FSA cache folder
+    ├── web-engine.mjs           # Worker-pooled WASM SIMD / OffscreenCanvas 2D photo & histogram pipeline
+    ├── render-worker.mjs        # Off-main-thread ES module Web Worker for decode, filters & histograms
     └── vendor/                  # Minimal Lit 2.8 ESM runtime (32 KB) for offline single-binary mode
+scripts/
+└── build-wasm.sh                # Local helper to build photodeck-wasm (simd128) into ui/web/pkg/
 docs/
 └── FULL_WEB_WASM.md             # Step-by-step instructions to compile photodeck-wasm & deploy static Full-Web mode
 ```

@@ -40,6 +40,7 @@ const EMBEDDED_PHOTODECK_MJS: &str = include_str!("../../../ui/web/photodeck.mjs
 const EMBEDDED_TRANSPORT_MJS: &str = include_str!("../../../ui/web/transport.mjs");
 const EMBEDDED_WEB_CACHE_MJS: &str = include_str!("../../../ui/web/web-cache.mjs");
 const EMBEDDED_WEB_ENGINE_MJS: &str = include_str!("../../../ui/web/web-engine.mjs");
+const EMBEDDED_RENDER_WORKER_MJS: &str = include_str!("../../../ui/web/render-worker.mjs");
 const VENDOR_LIT_INDEX: &str = include_str!("../../../ui/web/vendor/lit/index.js");
 const VENDOR_LIT_HTML: &str = include_str!("../../../ui/web/vendor/lit-html/lit-html.js");
 const VENDOR_LIT_IS_SERVER: &str = include_str!("../../../ui/web/vendor/lit-html/is-server.js");
@@ -237,6 +238,7 @@ async fn main() {
             .route("/transport.mjs", get(|| serve_static("text/javascript; charset=utf-8", EMBEDDED_TRANSPORT_MJS)))
             .route("/web-cache.mjs", get(|| serve_static("text/javascript; charset=utf-8", EMBEDDED_WEB_CACHE_MJS)))
             .route("/web-engine.mjs", get(|| serve_static("text/javascript; charset=utf-8", EMBEDDED_WEB_ENGINE_MJS)))
+            .route("/render-worker.mjs", get(|| serve_static("text/javascript; charset=utf-8", EMBEDDED_RENDER_WORKER_MJS)))
             .route("/vendor/lit/index.js", get(|| serve_static("text/javascript; charset=utf-8", VENDOR_LIT_INDEX)))
             .route("/vendor/lit-html/lit-html.js", get(|| serve_static("text/javascript; charset=utf-8", VENDOR_LIT_HTML)))
             .route("/vendor/lit-html/is-server.js", get(|| serve_static("text/javascript; charset=utf-8", VENDOR_LIT_IS_SERVER)))

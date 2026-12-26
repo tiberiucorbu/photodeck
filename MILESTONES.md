@@ -37,16 +37,18 @@ Focus: make daily management of 10k–100k+ photo libraries effortless on both D
 
 ---
 
-## Milestone 3 — Full Web Mode ("Open, Check, Close, No Drama")
-Focus: zero-install static site hosted on GitHub Pages / personal website using `photodeck-wasm`.
+## Milestone 3 — Full Web Mode ("Open, Check, Close, No Drama") *(Done)*
+Focus: zero-install static site hosted on GitHub Pages / personal website using `photodeck-wasm` (with automatic zero-dependency OffscreenCanvas fallback).
 
-- **WASM Build & CI Pipeline**: Compile `photodeck-wasm` to `wasm32-unknown-unknown` with `simd128` + `wasm-bindgen` into `ui/web/pkg/`.
-- **Web Worker Pool**: Run `WasmPhoto` decode, filter pipeline, and thumbnailing off the main thread so UI stays responsive.
-- **Dual Transport Adapter in `ui/web/`**:
+- **WASM Build & CI Pipeline** *(Done)*: `scripts/build-wasm.sh` + GitHub Actions `.github/workflows/ci-wasm.yml` compiling `photodeck-wasm` to `wasm32-unknown-unknown` with `simd128` + `wasm-bindgen --target web` into `ui/web/pkg/`.
+- **Web Worker Pool** *(Done)*: `ui/web/render-worker.mjs` + worker pool in `ui/web/web-engine.mjs` running image decode, filter pipeline (WASM SIMD or `OffscreenCanvas` 2D), thumbnailing, and histograms off the main thread with automatic main-thread fallback.
+- **Dual Transport Adapter & Progressive FSA** *(Done)*:
   - Auto-detect live `photodeck-headless` daemon (`POST /api/rpc` + SSE `/api/events`) vs standalone static hosting.
-  - In static mode: support **Drag & Drop**, **`<input type="file" multiple>`** (works on Firefox, Safari, and mobile), and **File System Access API (`showDirectoryPicker`)** on Chromium desktop with lazy per-folder loading (avoiding slow upfront recursive walks) + optional `.photodeck.ini` write-back.
-  - **Client-Side Download/Export**: Download edited photo(s) directly from WASM memory.
-- **Optional WASM Live-Scrub Accelerator in Daemon Mode**: When connected to `photodeck-headless`, optionally run `photodeck-wasm` on the already-fetched 1600px preview bitmap for 60fps slider dragging with zero server round-trips, syncing the final `EditOp` to the daemon on pointer-up.
+  - In static mode: **Drag & Drop**, **`<input type="file" multiple>`**, and **File System Access API (`showDirectoryPicker`)** with streaming breadth-first batches (24 files/batch + 120 ms heartbeat), pause-while-viewing, top-to-bottom viewport-first thumbnail queue, cancel/stop, and `.photodeck.ini` write-back.
+  - **Persistent Client-Side Cache (`ui/web/web-cache.mjs`)**: IndexedDB persistence for saved FSA library handles (1-click reopen), built-in LRU IndexedDB thumbnail cache, and optional **second FSA Cache Folder** for quota-free disk thumbnail caching.
+  - **Client-Side Download/Export**: Download edited photo(s) directly from browser memory.
+- **Live-Scrub Slider Accelerator** *(Done)*: Instant 60fps CSS/transform live preview while dragging any tone/straighten/saturation/sharpen/vignette slider with zero server or sidecar churn, committing the authoritative `EditOp` on pointer-up.
+- **Mobile & Touch UX** *(Done)*: Responsive 2-row non-overlapping portrait header, History API `popstate` support so Android Back returns from photo to Library without aborting scans, swipe left/right navigation, and collapsible full-height mobile Adjustment sheet.
 
 ---
 

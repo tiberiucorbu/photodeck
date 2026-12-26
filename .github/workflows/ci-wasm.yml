@@ -1,0 +1,55 @@
+name: CI & WASM Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  rust-test:
+    name: Rust Workspace Tests & Headless Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+      - name: Check headless release build
+        run: cargo build --release -p photodeck-headless
+
+  web-check:
+    name: Web UI Syntax Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check ES modules
+        run: node --check ui/web/photodeck.mjs ui/web/transport.mjs ui/web/web-engine.mjs ui/web/web-cache.mjs ui/web/render-worker.mjs
+
+  wasm-build:
+    name: Build photodeck-wasm (SIMD128)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - name: Install wasm-bindgen-cli
+        run: cargo install wasm-bindgen-cli --locked
+      - name: Compile photodeck-wasm with simd128
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+        run: |
+          cargo build --release --target wasm32-unknown-unknown -p photodeck-wasm
+          wasm-bindgen --target web --no-typescript --out-dir ui/web/pkg target/wasm32-unknown-unknown/release/photodeck_wasm.wasm
+      - name: Upload WASM package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: photodeck-wasm-pkg
+          path: ui/web/pkg/
