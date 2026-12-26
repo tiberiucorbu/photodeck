@@ -93,14 +93,20 @@ docs/
 
 ## 3. Headless RPC Protocol & HTTP Endpoints
 
-### Transport & Security
-- **RPC Commands**: `POST /api/rpc` — standard JSON-RPC over HTTP/1.1, HTTP/2, or HTTP/3 (triggers strict browser CORS preflight).
-- **Live Server Events**: `GET /api/events` — standard **Server-Sent Events (`EventSource`)** pushing `Library.changed`, `Photo.updated`, and `Library.health` with `X-Accel-Buffering: no`, `Cache-Control: no-cache`, and 20s keep-alive heartbeats. Zero WebSocket dependencies or custom upgrade framing.
-- **Auth & HTTPS Reverse Proxy**:
-  - Default bind is `127.0.0.1` with strict **same-origin only** CORS.
-  - Use `--allow-origin <ORIGIN>` to allowlist specific cross-origin frontends (e.g. `https://tiberiucorbu.github.io`).
-  - Optional `--token <SECRET>` (or `PHOTODECK_TOKEN` env var) protects all `/api/*` routes via `Authorization: Bearer <token>`, `X-PhotoDeck-Token`, or an `HttpOnly; SameSite=Strict` session cookie obtained from `POST /api/auth` (so tokens never appear in URLs or proxy logs).
-  - Recommended LAN/remote setup: keep `photodeck-headless` bound to `127.0.0.1:4390` behind **Caddy**, **Nginx**, or **Tailscale Serve** for TLS 1.3 + HTTP/2 multiplexing + proxy auth.
+### Transport & Security Architecture Decision (HTTP POST + SSE, No WebSockets)
+- **Why SSE instead of WebSocket**:
+  - Client → server traffic is pure request/response (`POST /api/rpc`); server → client traffic is low-frequency state notifications (`Library.changed`, `Photo.updated`, `Library.health`).
+  - Plain HTTP + SSE works cleanly through **Caddy, Nginx, Traefik, Cloudflare Tunnel, Tailscale Serve, Authelia/Authentik, and HTTP Basic Auth** without fragile `Upgrade` headers or custom WS framing.
+  - Behind HTTPS/HTTP2, SSE + RPC + thumbnails multiplex over a single TLS connection with zero 6-socket HTTP/1.1 contention.
+  - Standard browser CORS preflight on `POST application/json` protects localhost from cross-site hijacking (unlike browser WebSocket upgrades), and dropping `tungstenite`/`tokio-tungstenite` shrinks dependencies and attack surface.
+- **Endpoints & Headers**:
+  - `POST /api/rpc` — JSON-RPC commands over standard HTTP.
+  - `GET /api/events` — **Server-Sent Events (`EventSource`)** sending `X-Accel-Buffering: no`, `Cache-Control: no-cache, no-transform`, and 20s `: keep-alive` heartbeats so reverse proxies never buffer or drop idle streams.
+  - `POST /api/auth` — Exchanges `--token` for an `HttpOnly; SameSite=Strict` session cookie so `<img>`, `<video>`, and `EventSource` authenticate cleanly without **ever** placing secrets in URL query strings or proxy access logs.
+- **Hardened Defaults**:
+  - Default bind is `127.0.0.1` with strict **same-origin only** CORS (add `--allow-origin <ORIGIN>` only when explicitly connecting a cross-origin UI).
+  - Optional `--token <SECRET>` (or `PHOTODECK_TOKEN`) guards all `/api/*` endpoints via `Authorization: Bearer`, `X-PhotoDeck-Token`, or the `HttpOnly` session cookie, while keeping `/` accessible for the login prompt.
+  - Recommended LAN/remote deployment: keep `photodeck-headless` bound to `127.0.0.1:4390` behind an HTTPS reverse proxy (Caddy, Nginx, or Tailscale Serve) for TLS 1.3 + HTTP/2 + proxy-level auth.
 
 ### Implemented RPC Methods (Milestones 1 & 2)
 

@@ -43,7 +43,7 @@ Focus: zero-install static site hosted on GitHub Pages / personal website using 
 - **WASM Build & CI Pipeline**: Compile `photodeck-wasm` to `wasm32-unknown-unknown` with `simd128` + `wasm-bindgen` into `ui/web/pkg/`.
 - **Web Worker Pool**: Run `WasmPhoto` decode, filter pipeline, and thumbnailing off the main thread so UI stays responsive.
 - **Dual Transport Adapter in `ui/web/`**:
-  - Auto-detect live `photodeck-headless` daemon (`/ws`) vs standalone static hosting.
+  - Auto-detect live `photodeck-headless` daemon (`POST /api/rpc` + SSE `/api/events`) vs standalone static hosting.
   - In static mode: support **Drag & Drop**, **`<input type="file" multiple>`** (works on Firefox, Safari, and mobile), and **File System Access API (`showDirectoryPicker`)** on Chromium desktop with lazy per-folder loading (avoiding slow upfront recursive walks) + optional `.photodeck.ini` write-back.
   - **Client-Side Download/Export**: Download edited photo(s) directly from WASM memory.
 - **Optional WASM Live-Scrub Accelerator in Daemon Mode**: When connected to `photodeck-headless`, optionally run `photodeck-wasm` on the already-fetched 1600px preview bitmap for 60fps slider dragging with zero server round-trips, syncing the final `EditOp` to the daemon on pointer-up.
