@@ -10,8 +10,8 @@ use eframe::egui::{
 use photodeck_proto::{
     AddRootParams, BatchEditParams, DuplicateGroup, EditOp, ExifMetadata, ExportResult,
     ExportToFolderParams, FolderInfo, HealthReport, ListPhotosParams, MediaKind, PhotoDetails,
-    PhotoIdParams, PhotoSummary, SaveBakedParams, ScanProgress, SetCaptionParams, SetEditsParams,
-    SetStarParams,
+    PhotoIdParams, PhotoSummary, RedEyeSpot, RetouchStroke, SaveBakedParams, ScanProgress,
+    SetCaptionParams, SetEditsParams, SetStarParams,
 };
 
 use crate::backend::{BackendEvent, DesktopBackend, LocalConfig};
@@ -46,6 +46,15 @@ enum InspectorTab {
     Basic,
     Tone,
     Effects,
+    Creative,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CanvasTool {
+    None,
+    Retouch,
+    RedEye,
+    FocalPoint,
 }
 
 struct ExportModalState {
@@ -113,6 +122,15 @@ pub struct PhotoDeckApp {
     space_holding_orig: bool,
     zoom_1to1: bool,
     crop: CropState,
+    canvas_tool: CanvasTool,
+    retouch_radius: f32,
+    retouch_drag_dst: Option<(f32, f32)>,
+    redeye_radius: f32,
+    text_draft: String,
+    text_x: f32,
+    text_y: f32,
+    text_size: f32,
+    text_color: String,
     undo_stack: Vec<Vec<EditOp>>,
     redo_stack: Vec<Vec<EditOp>>,
     clipboard_ops: Option<Vec<EditOp>>,
@@ -195,6 +213,15 @@ impl PhotoDeckApp {
                 bottom: 0.9,
                 drag_start: None,
             },
+            canvas_tool: CanvasTool::None,
+            retouch_radius: 0.035,
+            retouch_drag_dst: None,
+            redeye_radius: 0.028,
+            text_draft: String::new(),
+            text_x: 0.5,
+            text_y: 0.88,
+            text_size: 0.055,
+            text_color: "#FFFFFF".into(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             clipboard_ops: None,
@@ -381,6 +408,8 @@ impl PhotoDeckApp {
         self.compare_mode = compare;
         self.compare_partner_id = partner_id;
         self.crop.active = false;
+        self.canvas_tool = CanvasTool::None;
+        self.retouch_drag_dst = None;
         self.zoom_1to1 = false;
         self.undo_stack.clear();
         self.redo_stack.clear();
@@ -398,6 +427,20 @@ impl PhotoDeckApp {
                 self.current_photo = Some(details.summary);
                 self.current_exif = details.exif;
                 self.current_ops = details.edits.ops;
+                if let Some(EditOp::TextOverlay { text, x, y, size, color }) = self
+                    .current_ops
+                    .iter()
+                    .find(|o| matches!(o, EditOp::TextOverlay { .. }))
+                    .cloned()
+                {
+                    self.text_draft = text;
+                    self.text_x = x;
+                    self.text_y = y;
+                    self.text_size = size;
+                    self.text_color = color;
+                } else {
+                    self.text_draft.clear();
+                }
                 self.refresh_editor_media(true, ctx);
             }
             Err(e) => {
@@ -411,6 +454,8 @@ impl PhotoDeckApp {
         self.editor_media.cancel_and_clear();
         self.mode = ViewMode::Library;
         self.crop.active = false;
+        self.canvas_tool = CanvasTool::None;
+        self.retouch_drag_dst = None;
         self.space_holding_orig = false;
     }
 
@@ -1320,12 +1365,13 @@ impl PhotoDeckApp {
                                 .color(MUTED),
                         );
                     } else {
-                        // Segmented tabs: Basic / Tone / Effects
+                        // Segmented tabs: Basic / Tone / Effects / Creative
                         ui.horizontal(|ui| {
                             for (tab, label) in [
                                 (InspectorTab::Basic, "Basic"),
                                 (InspectorTab::Tone, "Tone"),
                                 (InspectorTab::Effects, "Effects"),
+                                (InspectorTab::Creative, "Creative"),
                             ] {
                                 if toggle_chip(ui, label, self.inspector_tab == tab, label).clicked() {
                                     self.inspector_tab = tab;
@@ -1338,6 +1384,7 @@ impl PhotoDeckApp {
                             InspectorTab::Basic => self.draw_basic_tab(ui, ctx),
                             InspectorTab::Tone => self.draw_tone_tab(ui, ctx),
                             InspectorTab::Effects => self.draw_effects_tab(ui, ctx),
+                            InspectorTab::Creative => self.draw_creative_tab(ui, ctx),
                         }
                     }
 
@@ -1761,6 +1808,123 @@ impl PhotoDeckApp {
                     painter.rect_filled(Rect::from_min_max(Pos2::new(img_rect.left(), sel.top()), Pos2::new(sel.left(), sel.bottom())), 0.0, dim);
                     painter.rect_filled(Rect::from_min_max(Pos2::new(sel.right(), sel.top()), Pos2::new(img_rect.right(), sel.bottom())), 0.0, dim);
                     painter.rect_stroke(sel, 0.0, Stroke::new(2.0_f32, ACCENT), StrokeKind::Outside);
+                } else if self.canvas_tool != CanvasTool::None {
+                    let resp = ui.interact(
+                        img_rect,
+                        egui::Id::new("canvas_tool_overlay"),
+                        Sense::click_and_drag(),
+                    );
+                    let min_dim = img_rect.width().min(img_rect.height()).max(1.0);
+
+                    match self.canvas_tool {
+                        CanvasTool::Retouch => {
+                            if let Some(pos) = resp.hover_pos() {
+                                let r_px = self.retouch_radius * min_dim;
+                                painter.circle_stroke(pos, r_px, Stroke::new(1.5_f32, ACCENT));
+                            }
+                            if resp.drag_started() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let nx = ((pos.x - img_rect.left()) / img_rect.width()).clamp(0.0, 1.0);
+                                    let ny = ((pos.y - img_rect.top()) / img_rect.height()).clamp(0.0, 1.0);
+                                    self.retouch_drag_dst = Some((nx, ny));
+                                }
+                            }
+                            if let (Some((dx, dy)), Some(pos)) = (self.retouch_drag_dst, resp.interact_pointer_pos()) {
+                                let d_pt = Pos2::new(
+                                    img_rect.left() + dx * img_rect.width(),
+                                    img_rect.top() + dy * img_rect.height(),
+                                );
+                                let r_px = self.retouch_radius * min_dim;
+                                painter.circle_stroke(d_pt, r_px, Stroke::new(1.8_f32, ACCENT));
+                                painter.line_segment([d_pt, pos], Stroke::new(1.2_f32, STAR));
+                                painter.circle_stroke(pos, r_px, Stroke::new(1.5_f32, STAR));
+                            }
+                            if resp.drag_stopped() {
+                                if let (Some((dx, dy)), Some(pos)) =
+                                    (self.retouch_drag_dst.take(), resp.interact_pointer_pos())
+                                {
+                                    let mut sx = ((pos.x - img_rect.left()) / img_rect.width()).clamp(0.0, 1.0);
+                                    let mut sy = ((pos.y - img_rect.top()) / img_rect.height()).clamp(0.0, 1.0);
+                                    if (sx - dx).hypot(sy - dy) < 0.01 {
+                                        sx = (dx + self.retouch_radius * 2.2).clamp(0.02, 0.98);
+                                        sy = dy;
+                                    }
+                                    self.push_retouch_stroke(
+                                        RetouchStroke {
+                                            dst_x: dx,
+                                            dst_y: dy,
+                                            src_x: sx,
+                                            src_y: sy,
+                                            radius: self.retouch_radius,
+                                        },
+                                        ctx,
+                                    );
+                                }
+                            } else if resp.clicked() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let dx = ((pos.x - img_rect.left()) / img_rect.width()).clamp(0.0, 1.0);
+                                    let dy = ((pos.y - img_rect.top()) / img_rect.height()).clamp(0.0, 1.0);
+                                    let sx = (dx + self.retouch_radius * 2.2).clamp(0.02, 0.98);
+                                    self.push_retouch_stroke(
+                                        RetouchStroke {
+                                            dst_x: dx,
+                                            dst_y: dy,
+                                            src_x: sx,
+                                            src_y: dy,
+                                            radius: self.retouch_radius,
+                                        },
+                                        ctx,
+                                    );
+                                }
+                            }
+                            draw_tag(
+                                &painter,
+                                Pos2::new(stage_rect.center().x - 95.0, stage_rect.top() + 12.0),
+                                "RETOUCH: CLICK OR DRAG TO SOURCE",
+                            );
+                        }
+                        CanvasTool::RedEye => {
+                            if let Some(pos) = resp.hover_pos() {
+                                let r_px = self.redeye_radius * min_dim;
+                                painter.circle_stroke(pos, r_px, Stroke::new(1.6_f32, DANGER));
+                            }
+                            if resp.clicked() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let x = ((pos.x - img_rect.left()) / img_rect.width()).clamp(0.0, 1.0);
+                                    let y = ((pos.y - img_rect.top()) / img_rect.height()).clamp(0.0, 1.0);
+                                    self.push_redeye_spot(
+                                        RedEyeSpot {
+                                            x,
+                                            y,
+                                            radius: self.redeye_radius,
+                                        },
+                                        ctx,
+                                    );
+                                }
+                            }
+                            draw_tag(
+                                &painter,
+                                Pos2::new(stage_rect.center().x - 75.0, stage_rect.top() + 12.0),
+                                "RED EYE: CLICK EACH EYE",
+                            );
+                        }
+                        CanvasTool::FocalPoint => {
+                            if resp.clicked() {
+                                if let Some(pos) = resp.interact_pointer_pos() {
+                                    let x = ((pos.x - img_rect.left()) / img_rect.width()).clamp(0.0, 1.0);
+                                    let y = ((pos.y - img_rect.top()) / img_rect.height()).clamp(0.0, 1.0);
+                                    self.update_focal_center(x, y, ctx);
+                                    self.canvas_tool = CanvasTool::None;
+                                }
+                            }
+                            draw_tag(
+                                &painter,
+                                Pos2::new(stage_rect.center().x - 80.0, stage_rect.top() + 12.0),
+                                "CLICK PHOTO TO SET FOCAL POINT",
+                            );
+                        }
+                        CanvasTool::None => {}
+                    }
                 }
 
                 if self.space_holding_orig || self.compare_mode == CompareMode::Original {
@@ -1871,6 +2035,132 @@ impl PhotoDeckApp {
                 ctx,
             );
         }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(8.0);
+        ui.label(RichText::new("RETOUCH & RED EYE").size(10.5).strong().color(MUTED));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let ret_on = self.canvas_tool == CanvasTool::Retouch;
+            if toggle_chip(ui, "🩹 Retouch Brush", ret_on, "Click blemish or drag from blemish to clean patch").clicked() {
+                self.crop.active = false;
+                self.canvas_tool = if ret_on { CanvasTool::None } else { CanvasTool::Retouch };
+            }
+            let re_on = self.canvas_tool == CanvasTool::RedEye;
+            if toggle_chip(ui, "👁 Red Eye", re_on, "Click directly on red eyes to correct").clicked() {
+                self.crop.active = false;
+                self.canvas_tool = if re_on { CanvasTool::None } else { CanvasTool::RedEye };
+            }
+        });
+        if self.canvas_tool == CanvasTool::Retouch {
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("Brush Radius: {:.1}%", self.retouch_radius * 100.0)).size(11.5));
+            ui.add(egui::Slider::new(&mut self.retouch_radius, 0.01..=0.12).show_value(false));
+            let count = self.current_ops.iter().find_map(|o| match o {
+                EditOp::Retouch { strokes } => Some(strokes.len()),
+                _ => None,
+            }).unwrap_or(0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{count} stroke(s)")).size(11.0).color(MUTED));
+                if count > 0 && ui.small_button("Undo Stroke").clicked() {
+                    self.pop_retouch_stroke(ctx);
+                }
+            });
+        } else if self.canvas_tool == CanvasTool::RedEye {
+            ui.add_space(6.0);
+            ui.label(RichText::new(format!("Spot Radius: {:.1}%", self.redeye_radius * 100.0)).size(11.5));
+            ui.add(egui::Slider::new(&mut self.redeye_radius, 0.008..=0.09).show_value(false));
+            let count = self.current_ops.iter().find_map(|o| match o {
+                EditOp::RedEye { spots } => Some(spots.len()),
+                _ => None,
+            }).unwrap_or(0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{count} spot(s)")).size(11.0).color(MUTED));
+                if count > 0 && ui.small_button("Undo Spot").clicked() {
+                    self.pop_redeye_spot(ctx);
+                }
+            });
+        }
+    }
+
+    fn push_retouch_stroke(&mut self, stroke: RetouchStroke, ctx: &egui::Context) {
+        let mut next = self.current_ops.clone();
+        if let Some(EditOp::Retouch { strokes }) =
+            next.iter_mut().find(|o| matches!(o, EditOp::Retouch { .. }))
+        {
+            strokes.push(stroke);
+        } else {
+            next.push(EditOp::Retouch { strokes: vec![stroke] });
+        }
+        self.commit_ops(next, true, ctx);
+    }
+
+    fn pop_retouch_stroke(&mut self, ctx: &egui::Context) {
+        let mut next = self.current_ops.clone();
+        if let Some(pos) = next.iter().position(|o| matches!(o, EditOp::Retouch { .. })) {
+            let empty = if let EditOp::Retouch { strokes } = &mut next[pos] {
+                strokes.pop();
+                strokes.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                next.remove(pos);
+            }
+            self.commit_ops(next, true, ctx);
+        }
+    }
+
+    fn push_redeye_spot(&mut self, spot: RedEyeSpot, ctx: &egui::Context) {
+        let mut next = self.current_ops.clone();
+        if let Some(EditOp::RedEye { spots }) =
+            next.iter_mut().find(|o| matches!(o, EditOp::RedEye { .. }))
+        {
+            spots.push(spot);
+        } else {
+            next.push(EditOp::RedEye { spots: vec![spot] });
+        }
+        self.commit_ops(next, true, ctx);
+    }
+
+    fn pop_redeye_spot(&mut self, ctx: &egui::Context) {
+        let mut next = self.current_ops.clone();
+        if let Some(pos) = next.iter().position(|o| matches!(o, EditOp::RedEye { .. })) {
+            let empty = if let EditOp::RedEye { spots } = &mut next[pos] {
+                spots.pop();
+                spots.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                next.remove(pos);
+            }
+            self.commit_ops(next, true, ctx);
+        }
+    }
+
+    fn update_focal_center(&mut self, cx: f32, cy: f32, ctx: &egui::Context) {
+        let mut next = self.current_ops.clone();
+        let mut touched = false;
+        for op in &mut next {
+            match op {
+                EditOp::FocalBw { center_x, center_y, .. } => {
+                    *center_x = cx;
+                    *center_y = cy;
+                    touched = true;
+                }
+                EditOp::SoftFocus { center_x, center_y, .. } => {
+                    *center_x = cx;
+                    *center_y = cy;
+                    touched = true;
+                }
+                _ => {}
+            }
+        }
+        if touched {
+            self.commit_ops(next, true, ctx);
+        }
     }
 
     fn draw_tone_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1928,6 +2218,21 @@ impl PhotoDeckApp {
                 zero,
                 ctx,
             );
+        }
+
+        ui.add_space(10.0);
+        let mut clarity = self
+            .current_ops
+            .iter()
+            .find_map(|o| match o {
+                EditOp::Clarity { amount } => Some(*amount),
+                _ => None,
+            })
+            .unwrap_or(0.0);
+        ui.label(RichText::new(format!("Clarity (Local Contrast): {}%", (clarity * 100.0).round())).size(12.0));
+        let rc = ui.add(egui::Slider::new(&mut clarity, 0.0..=1.0).show_value(false));
+        if rc.drag_stopped() || (rc.changed() && !rc.dragged()) {
+            self.upsert_op(EditOp::Clarity { amount: clarity }, clarity < 0.02, ctx);
         }
     }
 
@@ -2003,6 +2308,193 @@ impl PhotoDeckApp {
                 ctx,
             );
         }
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(RichText::new("FILTERED B&W").size(10.5).strong().color(MUTED));
+        let fbw_hue = self.current_ops.iter().find_map(|o| match o {
+            EditOp::FilteredBw { hue_deg } => Some(*hue_deg),
+            _ => None,
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (lbl, h) in [
+                ("Red", 0.0),
+                ("Orange", 32.0),
+                ("Yellow", 60.0),
+                ("Green", 120.0),
+                ("Blue", 240.0),
+            ] {
+                let active = fbw_hue.is_some_and(|v| (v - h).abs() < 5.0);
+                if toggle_chip(ui, lbl, active, "Color-filtered monochrome").clicked() {
+                    if active {
+                        self.upsert_op(EditOp::FilteredBw { hue_deg: 0.0 }, true, ctx);
+                    } else {
+                        self.upsert_op(EditOp::FilteredBw { hue_deg: h }, false, ctx);
+                    }
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.label(RichText::new("GRADUATED TINT").size(10.5).strong().color(MUTED));
+        let (mut gt_hue, mut gt_str, mut gt_hor) = self
+            .current_ops
+            .iter()
+            .find_map(|o| match o {
+                EditOp::GraduatedTint { hue_deg, strength, horizon } => Some((*hue_deg, *strength, *horizon)),
+                _ => None,
+            })
+            .unwrap_or((210.0, 0.0, 0.55));
+        ui.horizontal_wrapped(|ui| {
+            for (lbl, h) in [
+                ("Sky Blue", 210.0),
+                ("Sunset", 25.0),
+                ("Gold", 48.0),
+                ("Emerald", 155.0),
+                ("Rose", 335.0),
+            ] {
+                let active = gt_str > 0.01 && (gt_hue - h).abs() < 10.0;
+                if toggle_chip(ui, lbl, active, "Top-down graduated color filter").clicked() {
+                    if active {
+                        self.upsert_op(EditOp::GraduatedTint { hue_deg: h, strength: 0.0, horizon: gt_hor }, true, ctx);
+                    } else {
+                        let s = if gt_str > 0.05 { gt_str } else { 0.5 };
+                        self.upsert_op(EditOp::GraduatedTint { hue_deg: h, strength: s, horizon: gt_hor }, false, ctx);
+                    }
+                }
+            }
+        });
+        if gt_str > 0.01 {
+            ui.label(RichText::new(format!("Strength: {}% · Horizon: {}%", (gt_str * 100.0).round(), (gt_hor * 100.0).round())).size(11.5));
+            let rs1 = ui.add(egui::Slider::new(&mut gt_str, 0.0..=1.0).show_value(false));
+            let rs2 = ui.add(egui::Slider::new(&mut gt_hor, 0.15..=0.9).show_value(false));
+            if rs1.drag_stopped() || rs2.drag_stopped() || (rs1.changed() && !rs1.dragged()) || (rs2.changed() && !rs2.dragged()) {
+                self.upsert_op(
+                    EditOp::GraduatedTint { hue_deg: gt_hue, strength: gt_str, horizon: gt_hor },
+                    gt_str < 0.02,
+                    ctx,
+                );
+            }
+            let _ = &mut gt_hue;
+        }
+    }
+
+    fn draw_creative_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        // Focal B&W
+        let fbw = self.current_ops.iter().find_map(|o| match o {
+            EditOp::FocalBw { center_x, center_y, radius, softness } => Some((*center_x, *center_y, *radius, *softness)),
+            _ => None,
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("FOCAL B&W").size(10.5).strong().color(MUTED));
+            if toggle_chip(ui, if fbw.is_some() { "On" } else { "Enable" }, fbw.is_some(), "Keep subject in color, background B&W").clicked() {
+                if fbw.is_some() {
+                    self.upsert_op(EditOp::FocalBw { center_x: 0.5, center_y: 0.5, radius: 0.3, softness: 0.25 }, true, ctx);
+                } else {
+                    self.upsert_op(EditOp::FocalBw { center_x: 0.5, center_y: 0.5, radius: 0.3, softness: 0.25 }, false, ctx);
+                }
+            }
+        });
+        if let Some((cx, cy, mut rad, mut soft)) = fbw {
+            ui.label(RichText::new(format!("Radius: {}% · Softness: {}%", (rad * 100.0).round(), (soft * 100.0).round())).size(11.5));
+            let r1 = ui.add(egui::Slider::new(&mut rad, 0.08..=0.85).show_value(false));
+            let r2 = ui.add(egui::Slider::new(&mut soft, 0.04..=0.65).show_value(false));
+            if r1.drag_stopped() || r2.drag_stopped() {
+                self.upsert_op(EditOp::FocalBw { center_x: cx, center_y: cy, radius: rad, softness: soft }, false, ctx);
+            }
+        }
+
+        ui.add_space(10.0);
+        // Soft Focus
+        let sf = self.current_ops.iter().find_map(|o| match o {
+            EditOp::SoftFocus { center_x, center_y, radius, amount } => Some((*center_x, *center_y, *radius, *amount)),
+            _ => None,
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("SOFT FOCUS").size(10.5).strong().color(MUTED));
+            if toggle_chip(ui, if sf.is_some() { "On" } else { "Enable" }, sf.is_some(), "Dreamy radial soft-focus blur").clicked() {
+                if sf.is_some() {
+                    self.upsert_op(EditOp::SoftFocus { center_x: 0.5, center_y: 0.5, radius: 0.28, amount: 0.0 }, true, ctx);
+                } else {
+                    self.upsert_op(EditOp::SoftFocus { center_x: 0.5, center_y: 0.5, radius: 0.28, amount: 0.6 }, false, ctx);
+                }
+            }
+        });
+        if let Some((cx, cy, mut rad, mut amt)) = sf {
+            ui.label(RichText::new(format!("Radius: {}% · Amount: {}%", (rad * 100.0).round(), (amt * 100.0).round())).size(11.5));
+            let r1 = ui.add(egui::Slider::new(&mut rad, 0.08..=0.85).show_value(false));
+            let r2 = ui.add(egui::Slider::new(&mut amt, 0.0..=1.0).show_value(false));
+            if r1.drag_stopped() || r2.drag_stopped() {
+                self.upsert_op(EditOp::SoftFocus { center_x: cx, center_y: cy, radius: rad, amount: amt }, amt < 0.02, ctx);
+            }
+        }
+
+        if fbw.is_some() || sf.is_some() {
+            ui.add_space(6.0);
+            let fp_on = self.canvas_tool == CanvasTool::FocalPoint;
+            if toggle_chip(ui, "🎯 Pick Focal Point on Photo", fp_on, "Click the subject on the photo").clicked() {
+                self.crop.active = false;
+                self.canvas_tool = if fp_on { CanvasTool::None } else { CanvasTool::FocalPoint };
+            }
+        }
+
+        ui.add_space(12.0);
+        ui.separator();
+        ui.add_space(8.0);
+        // Non-Destructive Text Overlay
+        ui.label(RichText::new("TEXT OVERLAY").size(10.5).strong().color(MUTED));
+        ui.add_space(4.0);
+        ui.add(egui::TextEdit::singleline(&mut self.text_draft).hint_text("Type overlay text…"));
+        ui.add_space(4.0);
+        ui.label(RichText::new(format!("X: {}% · Y: {}% · Size: {}%", (self.text_x * 100.0).round(), (self.text_y * 100.0).round(), (self.text_size * 100.0).round())).size(11.5));
+        ui.add(egui::Slider::new(&mut self.text_x, 0.05..=0.95).show_value(false));
+        ui.add(egui::Slider::new(&mut self.text_y, 0.05..=0.95).show_value(false));
+        ui.add(egui::Slider::new(&mut self.text_size, 0.02..=0.14).show_value(false));
+        ui.horizontal_wrapped(|ui| {
+            for (lbl, hex) in [
+                ("White", "#FFFFFF"),
+                ("Black", "#111111"),
+                ("Teal", "#00C9A7"),
+                ("Gold", "#F5B942"),
+                ("Red", "#FF5470"),
+            ] {
+                if toggle_chip(ui, lbl, self.text_color.eq_ignore_ascii_case(hex), hex).clicked() {
+                    self.text_color = hex.into();
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if accent_button(ui, "Apply Text").clicked() {
+                let empty = self.text_draft.trim().is_empty();
+                self.upsert_op(
+                    EditOp::TextOverlay {
+                        text: self.text_draft.trim().to_string(),
+                        x: self.text_x,
+                        y: self.text_y,
+                        size: self.text_size,
+                        color: self.text_color.clone(),
+                    },
+                    empty,
+                    ctx,
+                );
+            }
+            if ui.button("Remove").clicked() {
+                self.text_draft.clear();
+                self.upsert_op(
+                    EditOp::TextOverlay {
+                        text: String::new(),
+                        x: 0.5,
+                        y: 0.88,
+                        size: 0.055,
+                        color: "#FFFFFF".into(),
+                    },
+                    true,
+                    ctx,
+                );
+            }
+        });
     }
 
     fn draw_modals(&mut self, ctx: &egui::Context) {
@@ -2380,6 +2872,14 @@ fn format_op(op: &EditOp) -> String {
         EditOp::Sharpen { amount } => format!("Sharp {amount:.1}"),
         EditOp::Vignette { strength, .. } => format!("Vig {}%", (strength * 100.0).round()),
         EditOp::Invert => "Invert".into(),
+        EditOp::Clarity { amount } => format!("Clarity {}%", (amount * 100.0).round()),
+        EditOp::FilteredBw { hue_deg } => format!("Filter B&W {}°", hue_deg.round()),
+        EditOp::GraduatedTint { strength, .. } => format!("Grad Tint {}%", (strength * 100.0).round()),
+        EditOp::FocalBw { .. } => "Focal B&W".into(),
+        EditOp::SoftFocus { amount, .. } => format!("Soft Focus {}%", (amount * 100.0).round()),
+        EditOp::TextOverlay { .. } => "Text".into(),
+        EditOp::Retouch { strokes } => format!("Retouch ({})", strokes.len()),
+        EditOp::RedEye { spots } => format!("Red Eye ({})", spots.len()),
         EditOp::VideoTrim { start_sec, .. } => format!("Trim {start_sec:.1}s"),
     }
 }

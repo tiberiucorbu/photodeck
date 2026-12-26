@@ -126,11 +126,63 @@ pub enum EditOp {
     Vignette { strength: f32, radius: f32 },
     /// Invert colors.
     Invert,
+    /// Local contrast / micro-contrast pop (`clarity`): 0.0..=1.0.
+    Clarity { amount: f32 },
+    /// Color-filtered Black & White (`filteredbw`): hue_deg 0.0..=360.0 (0=Red, 60=Yellow, 120=Green, 240=Blue).
+    FilteredBw { hue_deg: f32 },
+    /// Top-down graduated color tint (`gradtint`).
+    GraduatedTint {
+        hue_deg: f32,
+        strength: f32,
+        horizon: f32,
+    },
+    /// Radial selective-color B&W (`focalbw`).
+    FocalBw {
+        center_x: f32,
+        center_y: f32,
+        radius: f32,
+        softness: f32,
+    },
+    /// Radial soft-focus / dreamy glow (`softfocus`).
+    SoftFocus {
+        center_x: f32,
+        center_y: f32,
+        radius: f32,
+        amount: f32,
+    },
+    /// Non-destructive text overlay (`text`).
+    TextOverlay {
+        text: String,
+        x: f32,
+        y: f32,
+        size: f32,
+        color: String,
+    },
+    /// Healing / clone retouch brush strokes (`retouch`).
+    Retouch { strokes: Vec<RetouchStroke> },
+    /// Red-eye correction spots (`redeye`).
+    RedEye { spots: Vec<RedEyeSpot> },
     /// Non-destructive video trim points in seconds.
     VideoTrim {
         start_sec: f32,
         end_sec: Option<f32>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetouchStroke {
+    pub dst_x: f32,
+    pub dst_y: f32,
+    pub src_x: f32,
+    pub src_y: f32,
+    pub radius: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RedEyeSpot {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

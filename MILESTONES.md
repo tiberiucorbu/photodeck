@@ -55,11 +55,11 @@ Focus: zero-install static site hosted on GitHub Pages / personal website using 
 ## Milestone 4 — Editing Depth, Organization & Packaging
 Focus: timeless everyday features without legacy bloat.
 
-- **Editing Tools**:
-  - **Retouch (Healing / Clone Brush)** with per-stroke undo/redo stored in `.photodeck.ini`.
-  - **Red Eye** manual/auto correction.
-  - **Local Contrast / Clarity**, **Filtered B&W**, **Graduated Tint**, and **Soft Focus / Focal B&W**.
-  - **Non-destructive Text Overlay**.
+- **Editing Tools** *(Done)*:
+  - **Retouch (Healing / Clone Brush)** with interactive canvas brush & per-stroke undo/redo stored in `.photodeck.ini` (`retouch=1,...`).
+  - **Red Eye** click-to-fix correction preserving specular catchlights (`redeye=1,...`).
+  - **Local Contrast / Clarity**, **Filtered B&W** (Red/Orange/Yellow/Green/Blue), **Graduated Tint**, and **Soft Focus / Focal B&W** (with click-to-place focal center).
+  - **Non-destructive Text Overlay** (`text=1,...`) with customizable position, size, and color.
 - **Organization**:
   - **Virtual Albums**, **Tags & Quick Tags**, **Timeline View**, **Fullscreen Slideshow**, and **Adjust Photo Date/Time**.
   - **Grid / Mosaic Collage Maker**.

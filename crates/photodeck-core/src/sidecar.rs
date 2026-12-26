@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use photodeck_proto::{EditOp, EditStack};
+use photodeck_proto::{EditOp, EditStack, RedEyeSpot, RetouchStroke};
 
 /// Per-photo metadata extracted from a folder's `.photodeck.ini` sidecar.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -318,6 +318,115 @@ pub fn parse_filters(raw: &str) -> Vec<EditOp> {
                 ops.push(EditOp::Vignette { strength, radius });
             }
             "invert" | "Invert" => ops.push(EditOp::Invert),
+            "clarity" => {
+                let amount = farg(1, 0.4).clamp(0.0, 1.0);
+                if amount > 0.01 {
+                    ops.push(EditOp::Clarity { amount });
+                }
+            }
+            "filteredbw" => {
+                let hue_deg = farg(1, 0.0).rem_euclid(360.0);
+                ops.push(EditOp::FilteredBw { hue_deg });
+            }
+            "gradtint" => {
+                let hue_deg = farg(1, 210.0).rem_euclid(360.0);
+                let strength = farg(2, 0.5).clamp(0.0, 1.0);
+                let horizon = farg(3, 0.55).clamp(0.1, 0.95);
+                if strength > 0.01 {
+                    ops.push(EditOp::GraduatedTint {
+                        hue_deg,
+                        strength,
+                        horizon,
+                    });
+                }
+            }
+            "focalbw" => {
+                let center_x = farg(1, 0.5).clamp(0.0, 1.0);
+                let center_y = farg(2, 0.5).clamp(0.0, 1.0);
+                let radius = farg(3, 0.3).clamp(0.05, 0.95);
+                let softness = farg(4, 0.25).clamp(0.02, 0.8);
+                ops.push(EditOp::FocalBw {
+                    center_x,
+                    center_y,
+                    radius,
+                    softness,
+                });
+            }
+            "softfocus" => {
+                let center_x = farg(1, 0.5).clamp(0.0, 1.0);
+                let center_y = farg(2, 0.5).clamp(0.0, 1.0);
+                let radius = farg(3, 0.28).clamp(0.05, 0.95);
+                let amount = farg(4, 0.6).clamp(0.0, 1.0);
+                if amount > 0.01 {
+                    ops.push(EditOp::SoftFocus {
+                        center_x,
+                        center_y,
+                        radius,
+                        amount,
+                    });
+                }
+            }
+            "text" => {
+                let x = farg(1, 0.5).clamp(0.0, 1.0);
+                let y = farg(2, 0.88).clamp(0.0, 1.0);
+                let size = farg(3, 0.05).clamp(0.015, 0.2);
+                let color = args.get(4).copied().unwrap_or("#FFFFFF").to_string();
+                let encoded = args.get(5).copied().unwrap_or("");
+                let text = unescape_sidecar_text(encoded);
+                if !text.trim().is_empty() {
+                    ops.push(EditOp::TextOverlay {
+                        text,
+                        x,
+                        y,
+                        size,
+                        color,
+                    });
+                }
+            }
+            "retouch" => {
+                let mut strokes = Vec::new();
+                if let Some(list) = args.get(1) {
+                    for seg in list.split('|') {
+                        let nums: Vec<f32> = seg
+                            .split(':')
+                            .filter_map(|s| s.parse::<f32>().ok())
+                            .collect();
+                        if nums.len() == 5 {
+                            strokes.push(RetouchStroke {
+                                dst_x: nums[0].clamp(0.0, 1.0),
+                                dst_y: nums[1].clamp(0.0, 1.0),
+                                src_x: nums[2].clamp(0.0, 1.0),
+                                src_y: nums[3].clamp(0.0, 1.0),
+                                radius: nums[4].clamp(0.005, 0.2),
+                            });
+                        }
+                    }
+                }
+                if !strokes.is_empty() {
+                    ops.push(EditOp::Retouch { strokes });
+                }
+            }
+            "redeye" => {
+                let mut spots = Vec::new();
+                if let Some(list) = args.get(1) {
+                    for seg in list.split('|') {
+                        let nums: Vec<f32> = seg
+                            .split(':')
+                            .filter_map(|s| s.parse::<f32>().ok())
+                            .collect();
+                        if nums.len() == 3 {
+                            spots.push(RedEyeSpot {
+                                x: nums[0].clamp(0.0, 1.0),
+                                y: nums[1].clamp(0.0, 1.0),
+                                radius: nums[2].clamp(0.005, 0.15),
+                            });
+                        }
+                    }
+                }
+                if !spots.is_empty() {
+                    ops.push(EditOp::RedEye { spots });
+                }
+            }
             "vtrim" => {
                 let start_sec = farg(1, 0.0).max(0.0);
                 let end_val = farg(2, -1.0);
@@ -377,6 +486,69 @@ pub fn serialize_filters(ops: &[EditOp]) -> String {
                 parts.push(format!("vignette=1,{strength:.6},{radius:.6}"))
             }
             EditOp::Invert => parts.push("invert=1".to_string()),
+            EditOp::Clarity { amount } => parts.push(format!("clarity=1,{amount:.4}")),
+            EditOp::FilteredBw { hue_deg } => parts.push(format!("filteredbw=1,{hue_deg:.2}")),
+            EditOp::GraduatedTint {
+                hue_deg,
+                strength,
+                horizon,
+            } => parts.push(format!("gradtint=1,{hue_deg:.2},{strength:.4},{horizon:.4}")),
+            EditOp::FocalBw {
+                center_x,
+                center_y,
+                radius,
+                softness,
+            } => parts.push(format!(
+                "focalbw=1,{center_x:.4},{center_y:.4},{radius:.4},{softness:.4}"
+            )),
+            EditOp::SoftFocus {
+                center_x,
+                center_y,
+                radius,
+                amount,
+            } => parts.push(format!(
+                "softfocus=1,{center_x:.4},{center_y:.4},{radius:.4},{amount:.4}"
+            )),
+            EditOp::TextOverlay {
+                text,
+                x,
+                y,
+                size,
+                color,
+            } => {
+                let safe_color = if color.starts_with('#') && color.len() == 7 {
+                    color.as_str()
+                } else {
+                    "#FFFFFF"
+                };
+                parts.push(format!(
+                    "text=1,{x:.4},{y:.4},{size:.4},{safe_color},{}",
+                    escape_sidecar_text(text)
+                ));
+            }
+            EditOp::Retouch { strokes } => {
+                if !strokes.is_empty() {
+                    let encoded: Vec<String> = strokes
+                        .iter()
+                        .map(|s| {
+                            format!(
+                                "{:.4}:{:.4}:{:.4}:{:.4}:{:.4}",
+                                s.dst_x, s.dst_y, s.src_x, s.src_y, s.radius
+                            )
+                        })
+                        .collect();
+                    parts.push(format!("retouch=1,{}", encoded.join("|")));
+                }
+            }
+            EditOp::RedEye { spots } => {
+                if !spots.is_empty() {
+                    let encoded: Vec<String> = spots
+                        .iter()
+                        .map(|s| format!("{:.4}:{:.4}:{:.4}", s.x, s.y, s.radius))
+                        .collect();
+                    parts.push(format!("redeye=1,{}", encoded.join("|")));
+                }
+            }
             EditOp::VideoTrim { start_sec, end_sec } => {
                 let end_v = end_sec.unwrap_or(-1.0);
                 parts.push(format!("vtrim=1,{start_sec:.3},{end_v:.3}"));
@@ -388,6 +560,41 @@ pub fn serialize_filters(ops: &[EditOp]) -> String {
     } else {
         format!("{};", parts.join(";"))
     }
+}
+
+fn escape_sidecar_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            ',' => out.push_str("%2C"),
+            ';' => out.push_str("%3B"),
+            '=' => out.push_str("%3D"),
+            '\r' | '\n' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_sidecar_text(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex_str, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -428,5 +635,63 @@ filters=enhance=1;bw=1;
         assert!(serialized.contains("caption=Sunset beach"));
         assert!(serialized.contains("rotate=rotate(1)"));
         assert!(serialized.contains("filters=enhance=1;bw=1;"));
+    }
+
+    #[test]
+    fn round_trips_milestone4_editing_depth_ops() {
+        let ops = vec![
+            EditOp::Clarity { amount: 0.65 },
+            EditOp::FilteredBw { hue_deg: 35.0 },
+            EditOp::GraduatedTint {
+                hue_deg: 210.0,
+                strength: 0.5,
+                horizon: 0.6,
+            },
+            EditOp::FocalBw {
+                center_x: 0.45,
+                center_y: 0.55,
+                radius: 0.3,
+                softness: 0.25,
+            },
+            EditOp::SoftFocus {
+                center_x: 0.5,
+                center_y: 0.5,
+                radius: 0.28,
+                amount: 0.6,
+            },
+            EditOp::TextOverlay {
+                text: "Hello, 2026; OK=100%".into(),
+                x: 0.5,
+                y: 0.88,
+                size: 0.06,
+                color: "#00C9A7".into(),
+            },
+            EditOp::Retouch {
+                strokes: vec![RetouchStroke {
+                    dst_x: 0.5,
+                    dst_y: 0.5,
+                    src_x: 0.4,
+                    src_y: 0.4,
+                    radius: 0.04,
+                }],
+            },
+            EditOp::RedEye {
+                spots: vec![RedEyeSpot {
+                    x: 0.35,
+                    y: 0.42,
+                    radius: 0.03,
+                }],
+            },
+        ];
+        let ser = serialize_filters(&ops);
+        let parsed = parse_filters(&ser);
+        assert_eq!(parsed.len(), ops.len(), "serialized: {ser}");
+        match &parsed[5] {
+            EditOp::TextOverlay { text, color, .. } => {
+                assert_eq!(text, "Hello, 2026; OK=100%");
+                assert_eq!(color, "#00C9A7");
+            }
+            other => panic!("expected TextOverlay, got {other:?}"),
+        }
     }
 }
