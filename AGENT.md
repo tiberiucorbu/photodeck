@@ -84,6 +84,10 @@ docs/
 3. **No `unsafe` in application code.** Delegate SIMD hot loops to vetted crates (`fast_image_resize`, `image`/`zune-jpeg`, `blake3`).
 4. **Original photo files are never modified in-place.** All edits, stars, and captions are stored non-destructively in per-folder `.photodeck.ini` files via atomic write-temp + rename, preserving any unknown sections/keys.
 5. **UI must remain stateless over the API.** `ui/web/` (and any future native UI) communicates strictly via `/ws`, `/api/rpc`, and `/api/*` media routes.
+6. **Per-file fault isolation & mass-failure detection.** A corrupted, truncated, or unreadable file MUST NEVER break a folder scan, thumbnail grid, pre-warmer, duplicate scan, or batch export:
+   - Decoders are wrapped in `std::panic::catch_unwind`; unreadable thumbnails return a clean `"CANNOT READ"` placeholder without aborting anything.
+   - Isolated bad files are quietly ignored (`"Cannot read"`).
+   - Systemic failures (`>= 5` failed AND `>= 25%` of attempted files, OR `>= 15` failed) flip `HealthReport.possible_bug = true` and emit `Library.health` so the UI surfaces a clear diagnostic error banner (indicating a likely bug, unsupported format, or broken storage).
 
 ---
 
@@ -98,6 +102,7 @@ docs/
 | Method | Params | Returns | Side Effects / Events |
 |---|---|---|---|
 | `Library.getStatus` | `{}` | `ScanProgress` | — |
+| `Library.getHealth` | `{}` | `HealthReport` | Reports isolated unreadable count vs systemic `possible_bug` alert |
 | `Library.addRoot` | `{ path }` | `ScanProgress` | Canonicalizes dir, starts watcher, rescans, prewarms, emits `Library.changed` |
 | `Library.removeRoot` | `{ path }` | `ScanProgress` | Removes root, rescans, emits `Library.changed` |
 | `Library.scan` | `{}` | `ScanProgress` | Rescans all roots, prewarms, emits `Library.changed` |

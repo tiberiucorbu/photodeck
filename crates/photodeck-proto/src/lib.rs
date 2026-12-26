@@ -227,6 +227,27 @@ pub struct ExportResult {
     pub errors: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CorruptFileInfo {
+    pub photo_id: PhotoId,
+    pub filename: String,
+    pub path: String,
+    pub error: String,
+}
+
+/// Library health report distinguishing isolated unreadable/corrupt files (quietly ignored)
+/// from widespread decode failures (flagged as a potential bug or broken storage).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HealthReport {
+    pub attempted: usize,
+    pub failed_count: usize,
+    /// True when failures exceed the systemic threshold (>= 5 and >= 25% of attempted, or >= 15).
+    pub possible_bug: bool,
+    pub summary: Option<String>,
+    /// Up to 20 sample failing files for diagnostics.
+    pub samples: Vec<CorruptFileInfo>,
+}
+
 // --- RPC Parameter Structs ---
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

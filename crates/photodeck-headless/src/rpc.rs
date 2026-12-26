@@ -11,6 +11,7 @@ use photodeck_proto::{
 use tokio::sync::broadcast;
 
 use crate::cache::MediaCache;
+use crate::health::HealthTracker;
 use crate::library::Library;
 use crate::video;
 use crate::watcher::WatcherHandle;
@@ -18,6 +19,7 @@ use crate::watcher::WatcherHandle;
 pub struct AppState {
     pub library: Arc<Library>,
     pub cache: Arc<MediaCache>,
+    pub health: Arc<HealthTracker>,
     pub events: broadcast::Sender<RpcEvent>,
     pub watcher: Arc<WatcherHandle>,
     pub prewarm_enabled: bool,
@@ -34,6 +36,8 @@ pub async fn dispatch_rpc(state: Arc<AppState>, req: RpcRequest) -> RpcResponse 
     match req.method.as_str() {
         "Library.getStatus" => RpcResponse::ok(id, state.library.status()),
 
+        "Library.getHealth" => RpcResponse::ok(id, state.health.report()),
+
         "Library.addRoot" => {
             let params: AddRootParams = match serde_json::from_value(req.params) {
                 Ok(p) => p,
@@ -46,12 +50,17 @@ pub async fn dispatch_rpc(state: Arc<AppState>, req: RpcRequest) -> RpcResponse 
             if let Err(e) = state.watcher.watch_dir(&canon) {
                 tracing::warn!("watcher failed on {}: {e}", canon.display());
             }
+            state.health.reset();
             let lib = state.library.clone();
             let progress = tokio::task::spawn_blocking(move || lib.rescan_all())
                 .await
                 .unwrap_or_else(|_| state.library.status());
             if state.prewarm_enabled {
-                state.cache.spawn_prewarm(state.library.clone());
+                state.cache.spawn_prewarm(
+                    state.library.clone(),
+                    state.health.clone(),
+                    state.events.clone(),
+                );
             }
             state.emit("Library.changed", &progress);
             RpcResponse::ok(id, progress)
@@ -72,12 +81,17 @@ pub async fn dispatch_rpc(state: Arc<AppState>, req: RpcRequest) -> RpcResponse 
         }
 
         "Library.scan" => {
+            state.health.reset();
             let lib = state.library.clone();
             let progress = tokio::task::spawn_blocking(move || lib.rescan_all())
                 .await
                 .unwrap_or_else(|_| state.library.status());
             if state.prewarm_enabled {
-                state.cache.spawn_prewarm(state.library.clone());
+                state.cache.spawn_prewarm(
+                    state.library.clone(),
+                    state.health.clone(),
+                    state.events.clone(),
+                );
             }
             state.emit("Library.changed", &progress);
             RpcResponse::ok(id, progress)

@@ -228,7 +228,13 @@ impl MediaCache {
     }
 
     /// Low-priority background thumbnail pre-warming so first-time grid scrolls feel instant.
-    pub fn spawn_prewarm(self: &Arc<Self>, library: Arc<Library>) {
+    /// Per-file decode failures are isolated and reported into `HealthTracker`.
+    pub fn spawn_prewarm(
+        self: &Arc<Self>,
+        library: Arc<Library>,
+        health: Arc<crate::health::HealthTracker>,
+        events: tokio::sync::broadcast::Sender<photodeck_proto::RpcEvent>,
+    ) {
         let cache = Arc::clone(self);
         tokio::spawn(async move {
             let records = library.all_photo_records();
@@ -241,6 +247,7 @@ impl MediaCache {
             }
             tracing::info!("background pre-warming {} thumbnails...", missing.len());
             let mut warmed = 0usize;
+            let mut failed = 0usize;
             for rec in missing {
                 let _permit = match cache.decode_sem.clone().acquire_owned().await {
                     Ok(p) => p,
@@ -248,17 +255,35 @@ impl MediaCache {
                 };
                 let c = cache.clone();
                 let l = library.clone();
+                let pid = rec.id.clone();
+                let fname = rec.filename.clone();
+                let pstr = rec.path.to_string_lossy().to_string();
                 let res = tokio::task::spawn_blocking(move || {
                     c.get_or_render_jpeg(&l, &rec, 360, true, 80, true)
                 })
                 .await;
-                if matches!(res, Ok(Ok(_))) {
-                    warmed += 1;
+                match res {
+                    Ok(Ok(_)) => {
+                        health.record_ok(&pid);
+                        warmed += 1;
+                    }
+                    Ok(Err(err)) => {
+                        failed += 1;
+                        tracing::debug!("skipping unreadable file '{}': {err}", fname);
+                        if let Some(report) = health.record_failure(&pid, &fname, &pstr, &err) {
+                            let _ = events.send(photodeck_proto::RpcEvent::new("Library.health", report));
+                        }
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        if let Some(report) = health.record_failure(&pid, &fname, &pstr, &e.to_string()) {
+                            let _ = events.send(photodeck_proto::RpcEvent::new("Library.health", report));
+                        }
+                    }
                 }
-                // Yield gently so interactive user requests always jump ahead.
                 tokio::task::yield_now().await;
             }
-            tracing::info!("background pre-warm finished ({warmed} thumbnails cached)");
+            tracing::info!("background pre-warm finished ({warmed} cached, {failed} unreadable)");
         });
     }
 

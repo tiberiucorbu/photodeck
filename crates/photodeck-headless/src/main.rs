@@ -1,5 +1,6 @@
 mod cache;
 mod db;
+mod health;
 mod library;
 mod rpc;
 mod video;
@@ -26,6 +27,7 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::cache::MediaCache;
 use crate::db::IndexDb;
+use crate::health::HealthTracker;
 use crate::library::Library;
 use crate::rpc::{dispatch_rpc, AppState};
 use crate::watcher::WatcherHandle;
@@ -111,6 +113,7 @@ async fn main() {
 
     let db = Arc::new(IndexDb::open(&db_path).expect("failed to open sqlite index"));
     let library = Arc::new(Library::new(db));
+    let health = Arc::new(HealthTracker::new());
     let cache = Arc::new(
         MediaCache::new(cache_dir.clone(), cli.max_ram_bases, cli.preview_px)
             .expect("failed to init cache dir"),
@@ -141,13 +144,14 @@ async fn main() {
             progress.elapsed_ms
         );
         if !cli.no_prewarm {
-            cache.spawn_prewarm(library.clone());
+            cache.spawn_prewarm(library.clone(), health.clone(), events_tx.clone());
         }
     }
 
     let state = Arc::new(AppState {
         library,
         cache,
+        health,
         events: events_tx,
         watcher,
         prewarm_enabled: !cli.no_prewarm,
@@ -291,7 +295,7 @@ async fn thumb_handler(
     Query(q): Query<SizeQuery>,
 ) -> impl IntoResponse {
     let max_dim = q.w.unwrap_or(320).clamp(64, 1024);
-    serve_rendered(state, id, max_dim, true, 80, true).await
+    serve_rendered(state, id, max_dim, true, 80, true, true).await
 }
 
 async fn preview_handler(
@@ -300,7 +304,7 @@ async fn preview_handler(
     Query(q): Query<SizeQuery>,
 ) -> impl IntoResponse {
     let max_dim = q.w.unwrap_or(1600).clamp(256, 4096);
-    serve_rendered(state, id, max_dim, true, 88, false).await
+    serve_rendered(state, id, max_dim, true, 88, false, false).await
 }
 
 async fn original_handler(
@@ -309,7 +313,7 @@ async fn original_handler(
     Query(q): Query<SizeQuery>,
 ) -> impl IntoResponse {
     let max_dim = q.w.unwrap_or(1600).clamp(256, 4096);
-    serve_rendered(state, id, max_dim, false, 88, false).await
+    serve_rendered(state, id, max_dim, false, 88, false, false).await
 }
 
 async fn serve_rendered(
@@ -319,6 +323,7 @@ async fn serve_rendered(
     edited: bool,
     quality: u8,
     use_disk_cache: bool,
+    fallback_placeholder: bool,
 ) -> impl IntoResponse {
     let Some(photo) = state.library.get_photo(&id) else {
         return (StatusCode::NOT_FOUND, "photo not found").into_response();
@@ -327,6 +332,9 @@ async fn serve_rendered(
         "\"{}-{}-{}-{}\"",
         photo.id, photo.mtime, photo.edit_hash, max_dim
     );
+    let pid = photo.id.clone();
+    let fname = photo.filename.clone();
+    let pstr = photo.path.to_string_lossy().to_string();
     let cache = state.cache.clone();
     let lib = state.library.clone();
     let sem = cache.decode_semaphore();
@@ -338,21 +346,49 @@ async fn serve_rendered(
     .await;
 
     match res {
-        Ok(Ok(bytes)) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "image/jpeg".to_string()),
-                (header::ETAG, etag),
+        Ok(Ok(bytes)) => {
+            state.health.record_ok(&pid);
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "image/jpeg".to_string()),
+                    (header::ETAG, etag),
+                    (
+                        header::CACHE_CONTROL,
+                        "public, max-age=31536000, immutable".to_string(),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
+        Ok(Err(e)) => {
+            tracing::debug!("cannot read '{}': {e}", fname);
+            if let Some(report) = state.health.record_failure(&pid, &fname, &pstr, &e) {
+                state.emit("Library.health", report);
+            }
+            if fallback_placeholder {
+                let ph = photodeck_core::pipeline::render_unreadable_placeholder_jpeg(max_dim);
                 (
-                    header::CACHE_CONTROL,
-                    "public, max-age=31536000, immutable".to_string(),
-                ),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "image/jpeg".to_string()),
+                        (header::CACHE_CONTROL, "no-store".to_string()),
+                    ],
+                    ph,
+                )
+                    .into_response()
+            } else {
+                (StatusCode::UNPROCESSABLE_ENTITY, format!("Cannot read file: {e}")).into_response()
+            }
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if let Some(report) = state.health.record_failure(&pid, &fname, &pstr, &msg) {
+                state.emit("Library.health", report);
+            }
+            (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response()
+        }
     }
 }
 

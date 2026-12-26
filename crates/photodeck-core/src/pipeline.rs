@@ -141,24 +141,33 @@ pub fn encode_format(
 }
 
 /// Decode either a standard image or (when `raw` feature is enabled) a camera RAW image into RGBA.
+/// Wraps decoder internals in `catch_unwind` so malformed/corrupted files can never crash a worker.
 pub fn decode_any_from_bytes(
     bytes: &[u8],
     is_raw: bool,
     max_dim: Option<u32>,
 ) -> Result<(RgbaImage, u32, u32), String> {
-    let oriented = if is_raw {
-        #[cfg(feature = "raw")]
-        {
-            crate::raw::decode_raw_bytes(bytes)?
+    let decoded_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if is_raw {
+            #[cfg(feature = "raw")]
+            {
+                crate::raw::decode_raw_bytes(bytes)
+            }
+            #[cfg(not(feature = "raw"))]
+            {
+                Err("RAW decoding requires the `raw` feature".to_string())
+            }
+        } else {
+            let exif_meta = crate::exif::read_exif_from_bytes(bytes);
+            let decoded = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+            Ok(apply_exif_orientation(decoded.to_rgba8(), exif_meta.orientation))
         }
-        #[cfg(not(feature = "raw"))]
-        {
-            return Err("RAW decoding requires the `raw` feature".to_string());
-        }
-    } else {
-        let exif_meta = crate::exif::read_exif_from_bytes(bytes);
-        let decoded = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
-        apply_exif_orientation(decoded.to_rgba8(), exif_meta.orientation)
+    }));
+
+    let oriented = match decoded_res {
+        Ok(Ok(img)) => img,
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Err("decoder panicked on malformed file".to_string()),
     };
 
     let (orig_w, orig_h) = oriented.dimensions();
@@ -167,6 +176,30 @@ pub fn decode_any_from_bytes(
         _ => oriented,
     };
     Ok((out, orig_w, orig_h))
+}
+
+/// Generate a clean dark-studio placeholder JPEG when an individual file is corrupted/unreadable
+/// so the grid never breaks.
+pub fn render_unreadable_placeholder_jpeg(max_dim: u32) -> Vec<u8> {
+    let w = max_dim.clamp(96, 480);
+    let h = ((w * 3) / 4).max(72);
+    let mut img = RgbaImage::from_pixel(w, h, Rgba([24, 28, 36, 255]));
+    // Subtle diagonal muted cross inside center box
+    let cx = w / 2;
+    let cy = h / 2;
+    let r = (h / 6).max(12);
+    for d in -(r as i32)..=(r as i32) {
+        for thick in -1i32..=1 {
+            let x1 = (cx as i32 + d + thick).clamp(0, w as i32 - 1) as u32;
+            let y1 = (cy as i32 + d).clamp(0, h as i32 - 1) as u32;
+            let x2 = (cx as i32 + d + thick).clamp(0, w as i32 - 1) as u32;
+            let y2 = (cy as i32 - d).clamp(0, h as i32 - 1) as u32;
+            img.put_pixel(x1, y1, Rgba([130, 140, 158, 255]));
+            img.put_pixel(x2, y2, Rgba([130, 140, 158, 255]));
+        }
+    }
+    draw_watermark(&mut img, "CANNOT READ");
+    encode_jpeg(&img, 78).unwrap_or_default()
 }
 
 /// Render a full-quality edited image for Export / Safe Baked Save, with optional bottom-right watermark.
