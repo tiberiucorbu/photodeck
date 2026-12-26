@@ -204,6 +204,88 @@ impl MediaCache {
         Ok(jpeg)
     }
 
+    /// Return a decoded RGBA image directly for native GPU upload (zero JPEG round-trip for previews).
+    /// When `use_disk_cache` is true, checks and populates the shared JPEG thumbnail cache on disk.
+    pub fn get_or_render_rgba(
+        &self,
+        library: &Library,
+        photo: &PhotoRecord,
+        max_dim: u32,
+        edited: bool,
+        use_disk_cache: bool,
+    ) -> Result<RgbaImage, String> {
+        let key = Self::disk_cache_key(photo, max_dim, edited);
+        let cache_path = self.cache_dir.join(format!("{key}.jpg"));
+
+        if use_disk_cache {
+            if let Ok(cached_bytes) = fs::read(&cache_path) {
+                if let Ok(img) = image::load_from_memory(&cached_bytes) {
+                    return Ok(img.to_rgba8());
+                }
+            }
+        }
+
+        if photo.kind == MediaKind::Video {
+            let jpeg = video::extract_video_thumb_jpeg(&photo.path, max_dim)?;
+            if use_disk_cache {
+                let tmp = self.cache_dir.join(format!("{key}.tmp"));
+                if fs::write(&tmp, &jpeg).is_ok() {
+                    let _ = fs::rename(&tmp, &cache_path);
+                }
+            }
+            return image::load_from_memory(&jpeg)
+                .map(|img| img.to_rgba8())
+                .map_err(|e| format!("video thumb decode failed: {e}"));
+        }
+
+        let ops: &[EditOp] = if edited { &photo.edits.ops } else { &[] };
+        let is_raw = photo.kind == MediaKind::Raw;
+
+        let rendered = if max_dim <= 480 {
+            let raw_bytes = fs::read(&photo.path)
+                .map_err(|e| format!("failed to read '{}': {e}", photo.path.display()))?;
+            let exif = read_exif_from_bytes(&raw_bytes);
+            let pre_dim = if ops.is_empty() { max_dim } else { max_dim * 2 };
+            let (base, orig_w, orig_h) = decode_any_from_bytes(&raw_bytes, is_raw, Some(pre_dim))
+                .map_err(|e| format!("decode failed for '{}': {e}", photo.filename))?;
+            library.update_dimensions(&photo.id, orig_w, orig_h, exif.date_taken);
+            let edited_img = if ops.is_empty() {
+                base
+            } else {
+                apply_edit_stack(base, ops)
+            };
+            if edited_img.width().max(edited_img.height()) > max_dim {
+                resize_fit_fast(&edited_img, max_dim)
+            } else {
+                edited_img
+            }
+        } else {
+            let base = self.get_or_decode_base(library, photo)?;
+            let working = (*base).clone();
+            let edited_img = if ops.is_empty() {
+                working
+            } else {
+                apply_edit_stack(working, ops)
+            };
+            if edited_img.width().max(edited_img.height()) > max_dim {
+                resize_fit_lanczos3(&edited_img, max_dim)
+            } else {
+                edited_img
+            }
+        };
+
+        if use_disk_cache {
+            if let Ok(jpeg) = encode_jpeg(&rendered, 82) {
+                let tmp = self.cache_dir.join(format!("{key}.tmp"));
+                if fs::write(&tmp, &jpeg).is_ok() {
+                    let _ = fs::rename(&tmp, &cache_path);
+                }
+            }
+        }
+
+        Ok(rendered)
+    }
+
     pub fn compute_photo_histogram(
         &self,
         library: &Library,

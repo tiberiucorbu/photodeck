@@ -64,11 +64,12 @@ Focus: timeless everyday features without legacy bloat.
   - **Virtual Albums**, **Tags & Quick Tags**, **Timeline View**, **Fullscreen Slideshow**, and **Adjust Photo Date/Time**.
   - **Grid / Mosaic Collage Maker**.
   - **Places Map** (offline/OSM Leaflet or MapLibre pins from local GPS EXIF — zero cloud tracking).
-- **Desktop & Cross-Platform Distribution**:
-  - Single-binary GitHub Releases for Linux (`x86_64` & `aarch64` musl), macOS (Apple Silicon + Intel), and Windows (`x86_64`).
-  - Optional `--open` flag to launch the default browser tab automatically on desktop double-click.
-  - Optional lightweight native desktop shell / quick viewer (talking to `photodeck-headless` over localhost/UDS) and Android Termux / WebView APK packaging.
-  - Responsive touch layout in `ui/web/` (swipe navigation, pinch-to-zoom, mobile toolbar) for phones browsing a LAN potato server.
+- **Desktop & Cross-Platform Distribution** *(Done)*:
+  - **Native Rust GPU Desktop App (`crates/photodeck-desktop`, `eframe`/`egui`)**: Zero WebView / zero Electron hybrid desktop app — runs local `jwalk`/SQLite/`photodeck-core` engine directly in-process (direct RGBA → GPU texture upload, zero HTTP hop) OR connects to any remote `photodeck-headless` server over HTTP POST + SSE with Bearer token auth.
+  - **Single-binary GitHub Releases** (`.github/workflows/release.yml`): Cross-platform CI building stripped `photodeck-desktop` + `photodeck-headless` archives for Linux (`x86_64`), macOS (Apple Silicon + Intel), and Windows (`x86_64`).
+  - **Linux Desktop Integration**: `packaging/linux/photodeck.desktop`, SVG icon, and `packaging/linux/install-user.sh` user installer.
+  - **`--open` CLI flag** on `photodeck-headless` to launch the default browser tab automatically.
+  - *Next up*: Android Termux / WebView APK packaging & pinch-to-zoom.
 
 ---
 

@@ -65,6 +65,12 @@ crates/
 │       ├── video.rs             # Optional ffmpeg video thumbnailing & frame snapshot (clean fallback if absent)
 │       ├── rpc.rs               # JSON-RPC dispatcher for POST /api/rpc
 │       └── watcher.rs           # Debounced OS folder watcher (notify) pushing Library.changed events
+├── photodeck-desktop/           # Native GPU desktop app (eframe/egui, zero WebView; hybrid local engine + remote SSE client)
+│   └── src/
+│       ├── main.rs              # CLI (--connect, --token, local roots), procedural icon, eframe launcher
+│       ├── backend.rs           # Hybrid DesktopBackend: in-process local engine + remote HTTP/SSE client (ureq)
+│       ├── textures.rs          # Top-to-bottom GPU thumbnail LRU + priority latest-wins editor preview loader
+│       └── app.rs               # Dark-studio egui UI (virtualized grid, Photo Tray, dupes, 1-up editor, crop, histogram, export)
 └── photodeck-wasm/              # wasm-bindgen bindings over photodeck-core for Mode 1 (Full Web)
     └── src/lib.rs               # WasmPhoto, render_thumb_jpeg, read_exif_json, sidecar helpers
 ui/

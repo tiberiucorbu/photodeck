@@ -1,11 +1,3 @@
-mod cache;
-mod db;
-mod health;
-mod library;
-mod rpc;
-mod video;
-mod watcher;
-
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -21,19 +13,18 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
 use futures_util::stream::{self, Stream};
+use photodeck_headless::cache::MediaCache;
+use photodeck_headless::db::IndexDb;
+use photodeck_headless::health::HealthTracker;
+use photodeck_headless::library::Library;
+use photodeck_headless::rpc::{dispatch_rpc, AppState};
+use photodeck_headless::watcher::WatcherHandle;
 use photodeck_proto::RpcRequest;
 use serde::Deserialize;
 use tokio::sync::broadcast;
 use tower::ServiceExt;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
-
-use crate::cache::MediaCache;
-use crate::db::IndexDb;
-use crate::health::HealthTracker;
-use crate::library::Library;
-use crate::rpc::{dispatch_rpc, AppState};
-use crate::watcher::WatcherHandle;
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../../../ui/web/index.html");
 const EMBEDDED_PHOTODECK_MJS: &str = include_str!("../../../ui/web/photodeck.mjs");
@@ -97,6 +88,10 @@ struct Cli {
     /// Omit for strict same-origin only.
     #[arg(long = "allow-origin")]
     allow_origins: Vec<String>,
+
+    /// Open the embedded UI automatically in the default browser on startup
+    #[arg(long, default_value_t = false)]
+    open: bool,
 
     /// Root photo folders to scan and watch on startup
     roots: Vec<PathBuf>,
@@ -263,7 +258,29 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .expect("failed to bind TCP listener");
+    if cli.open {
+        let url = format!("http://{addr}");
+        let _ = open_in_browser(&url);
+    }
     axum::serve(listener, app).await.expect("server error");
+}
+
+fn open_in_browser(url: &str) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(url).spawn()?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open").arg(url).spawn()?;
+    }
+    Ok(())
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

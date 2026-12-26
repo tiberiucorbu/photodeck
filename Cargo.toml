@@ -4,6 +4,7 @@ members = [
     "crates/photodeck-proto",
     "crates/photodeck-core",
     "crates/photodeck-headless",
+    "crates/photodeck-desktop",
     "crates/photodeck-wasm",
 ]
 

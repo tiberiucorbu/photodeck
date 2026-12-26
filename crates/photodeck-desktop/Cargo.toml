@@ -1,0 +1,22 @@
+[package]
+name = "photodeck-desktop"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[dependencies]
+photodeck-proto = { path = "../photodeck-proto" }
+photodeck-core = { path = "../photodeck-core", features = ["raw"] }
+photodeck-headless = { path = "../photodeck-headless" }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+rfd = "0.15"
+ureq = { version = "2", features = ["json"] }
+tokio.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+image.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true

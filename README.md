@@ -12,21 +12,29 @@ A fast, local-first, **headless photo library & non-destructive editing engine**
 ## Three Deployment Modes (One Core)
 
 1. **Full Web (`photodeck-wasm` + FSA / Drag-Drop)** — Open in a browser tab, view/edit photos, close tab — zero install, 100% client-side private.
-2. **Desktop (`photodeck-headless`)** — One stripped self-contained binary with the UI embedded inside, instant native scanning (~7 ms for 1,000+ photos), and live OS folder watching.
-3. **Headless Media Server / Potato (`--bind 0.0.0.0 --max-ram-bases 3 --preview-px 1280`)** — Runs on a Raspberry Pi, NAS, or old laptop with zero external shared libraries (`libc`/`libm` only) and is browsed from any phone or laptop on your LAN.
+2. **Native Desktop (`photodeck-desktop`)** — Pure Rust GPU desktop app (`eframe`/`egui`, zero WebView/Electron/browser runtime) with direct in-process `jwalk` scanning, native OS folder pickers, GPU-accelerated virtualized grid, and optional remote connection to any `photodeck-headless` server.
+3. **Headless Media Server / Potato (`photodeck-headless`)** — One stripped self-contained binary with embedded browser-tab UI (`--open` to auto-open browser, or `--bind 127.0.0.1` behind Caddy/Nginx/Tailscale HTTPS proxy) running on a Raspberry Pi, NAS, or old laptop.
 
 ## Quick Start
 
 ```bash
-# Single self-contained binary (UI embedded)
-cargo build --release --bin photodeck-headless
-./target/release/photodeck-headless --port 4390 ~/Pictures
+# 1. Native GPU Desktop App (zero browser/WebView)
+cargo build --release -p photodeck-desktop
+./target/release/photodeck-desktop ~/Pictures
+
+# Or connect the native desktop app to a remote PhotoDeck headless server
+./target/release/photodeck-desktop --connect https://photos.example.com --token "$PHOTODECK_TOKEN"
+
+# Linux desktop launcher & user install (~/.local/bin + menu entry)
+./packaging/linux/install-user.sh
+
+# 2. Single self-contained Headless Server (embedded Lit browser-tab UI)
+cargo build --release -p photodeck-headless
+./target/release/photodeck-headless --port 4390 --open ~/Pictures
 
 # Low-RAM / Raspberry Pi / LAN media server
-./target/release/photodeck-headless --bind 0.0.0.0 --port 4390 --max-ram-bases 3 --preview-px 1280 /mnt/photos
+./target/release/photodeck-headless --bind 127.0.0.1 --port 4390 --max-ram-bases 3 --preview-px 1280 /mnt/photos
 ```
-
-Then open **`http://127.0.0.1:4390`** in your browser.
 
 ## Architecture & Roadmap
 

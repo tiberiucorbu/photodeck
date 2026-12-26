@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=PhotoDeck
+GenericName=Photo Viewer & Non-Destructive Studio
+Comment=Fast, local-first native GPU photo library & non-destructive editor
+Exec=photodeck-desktop %F
+Icon=photodeck
+Terminal=false
+Categories=Graphics;Photography;Viewer;
+MimeType=inode/directory;image/jpeg;image/png;image/webp;image/tiff;image/gif;image/bmp;
+StartupWMClass=PhotoDeck
+Keywords=photo;viewer;gallery;editor;raw;pictures;
