@@ -7,6 +7,6 @@ Exec=photodeck-desktop %F
 Icon=photodeck
 Terminal=false
 Categories=Graphics;Photography;Viewer;
-MimeType=inode/directory;image/jpeg;image/png;image/webp;image/tiff;image/gif;image/bmp;
+MimeType=inode/directory;image/jpeg;image/png;image/webp;image/tiff;image/gif;image/bmp;video/mp4;video/webm;video/quicktime;video/x-matroska;
 StartupWMClass=PhotoDeck
 Keywords=photo;viewer;gallery;editor;raw;pictures;

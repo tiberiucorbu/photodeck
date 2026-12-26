@@ -3153,6 +3153,7 @@ dependencies = [
 name = "photodeck-desktop"
 version = "0.2.0"
 dependencies = [
+ "arboard",
  "clap",
  "eframe",
  "image",

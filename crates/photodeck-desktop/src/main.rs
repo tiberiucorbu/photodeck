@@ -1,6 +1,7 @@
 mod app;
 mod backend;
 mod textures;
+mod video_player;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -82,7 +83,7 @@ fn decode_single_photo_fast(path: &Path, preview_px: u32) -> Result<egui::ColorI
         .and_then(classify_media_ext)
         .unwrap_or(MediaKind::Photo);
     if kind == MediaKind::Video {
-        return Err("Video file — click Edit in Studio or Play in System Player".into());
+        return Err("__VIDEO__".into());
     }
     let bytes = std::fs::read(path).map_err(|e| format!("cannot read file: {e}"))?;
     let (base, _, _) =

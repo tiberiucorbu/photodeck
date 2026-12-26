@@ -15,7 +15,8 @@ use photodeck_proto::{
 };
 
 use crate::backend::{BackendEvent, DesktopBackend, LocalConfig};
-use crate::textures::{EditorMediaLoader, ThumbManager};
+use crate::textures::{preview_cache_key, EditorMediaLoader, ThumbManager};
+use crate::video_player::{format_timecode, InlineVideoPlayer};
 
 const BG_DARK: Color32 = Color32::from_rgb(13, 16, 22);
 const SURFACE: Color32 = Color32::from_rgb(20, 25, 35);
@@ -139,6 +140,10 @@ pub struct PhotoDeckApp {
     // Media loaders
     thumbs: ThumbManager,
     editor_media: EditorMediaLoader,
+    video_player: InlineVideoPlayer,
+    os_clipboard: Option<arboard::Clipboard>,
+    editor_zoom: f32,
+    editor_pan: Vec2,
 
     // Health & modals & toast
     health: Option<HealthReport>,
@@ -249,6 +254,10 @@ impl PhotoDeckApp {
             clipboard_ops: None,
             thumbs: ThumbManager::new(),
             editor_media: EditorMediaLoader::new(),
+            video_player: InlineVideoPlayer::new(),
+            os_clipboard: None,
+            editor_zoom: 1.0,
+            editor_pan: Vec2::ZERO,
             health: None,
             health_dismissed: false,
             health_expanded: false,
@@ -386,7 +395,8 @@ impl PhotoDeckApp {
     fn switch_to_local(&mut self, ctx: &egui::Context) {
         self.backend.shutdown();
         self.thumbs.clear();
-        self.editor_media.cancel_and_clear();
+        self.editor_media.clear_all_cache();
+        self.video_player.clear();
         let cfg_clone = LocalConfig {
             roots: self.local_cfg.roots.clone(),
             cache_dir: self.local_cfg.cache_dir.clone(),
@@ -415,13 +425,81 @@ impl PhotoDeckApp {
         }
         self.backend.shutdown();
         self.thumbs.clear();
-        self.editor_media.cancel_and_clear();
+        self.editor_media.clear_all_cache();
+        self.video_player.clear();
         self.backend =
             DesktopBackend::new_remote(trimmed.clone(), token, self.event_tx.clone(), ctx.clone());
         self.mode = ViewMode::Library;
         self.active_folder_id = None;
         self.refresh_all();
         self.notify(format!("Connected to {trimmed}"));
+    }
+
+    fn copy_photo_to_clipboard(&mut self, photo: &PhotoSummary) {
+        if photo.kind == MediaKind::Video {
+            if let Some(src) = self.backend.media_source(photo) {
+                if self.os_clipboard.is_none() {
+                    self.os_clipboard = arboard::Clipboard::new().ok();
+                }
+                if let Some(cb) = &mut self.os_clipboard {
+                    if cb.set_text(src).is_ok() {
+                        self.notify("Copied video path to clipboard");
+                        return;
+                    }
+                }
+            }
+            self.notify("Could not access system clipboard");
+            return;
+        }
+        match self.backend.load_preview_rgba(photo, false, 4096) {
+            Ok(rgba) => {
+                let (w, h) = (rgba.width() as usize, rgba.height() as usize);
+                if self.os_clipboard.is_none() {
+                    self.os_clipboard = arboard::Clipboard::new().ok();
+                }
+                if let Some(cb) = &mut self.os_clipboard {
+                    let img_data = arboard::ImageData {
+                        width: w,
+                        height: h,
+                        bytes: std::borrow::Cow::Owned(rgba.into_raw()),
+                    };
+                    match cb.set_image(img_data) {
+                        Ok(()) => self.notify(format!("Copied image to clipboard ({w}×{h})")),
+                        Err(e) => self.notify(format!("Clipboard copy failed: {e}")),
+                    }
+                } else {
+                    self.notify("System clipboard unavailable");
+                }
+            }
+            Err(e) => self.notify(format!("Copy failed: {e}")),
+        }
+    }
+
+    fn prefetch_around(&mut self, photo_id: &str, ctx: &egui::Context) {
+        if self.photos.len() <= 1 {
+            return;
+        }
+        let Some(idx) = self.photos.iter().position(|x| x.id == photo_id) else {
+            return;
+        };
+        let len = self.photos.len();
+        let mut neighbors = Vec::with_capacity(3);
+        let next1 = (idx + 1) % len;
+        let prev1 = (idx + len - 1) % len;
+        if next1 != idx {
+            neighbors.push(self.photos[next1].clone());
+        }
+        if prev1 != idx && prev1 != next1 {
+            neighbors.push(self.photos[prev1].clone());
+        }
+        if len > 3 {
+            let next2 = (idx + 2) % len;
+            if next2 != idx && next2 != prev1 {
+                neighbors.push(self.photos[next2].clone());
+            }
+        }
+        self.editor_media
+            .prefetch_neighbors(&neighbors, &self.backend, ctx);
     }
 
     fn open_editor(
@@ -439,6 +517,8 @@ impl PhotoDeckApp {
         self.canvas_tool = CanvasTool::None;
         self.retouch_drag_dst = None;
         self.zoom_1to1 = false;
+        self.editor_zoom = 1.0;
+        self.editor_pan = Vec2::ZERO;
         self.undo_stack.clear();
         self.redo_stack.clear();
 
@@ -452,6 +532,7 @@ impl PhotoDeckApp {
                 self.caption_buf = details.summary.caption.clone();
                 self.photo_by_id
                     .insert(details.summary.id.clone(), details.summary.clone());
+                let summary_id = details.summary.id.clone();
                 self.current_photo = Some(details.summary);
                 self.current_exif = details.exif;
                 self.current_ops = details.edits.ops;
@@ -469,7 +550,8 @@ impl PhotoDeckApp {
                 } else {
                     self.text_draft.clear();
                 }
-                self.refresh_editor_media(true, ctx);
+                self.refresh_editor_media(ctx);
+                self.prefetch_around(&summary_id, ctx);
             }
             Err(e) => {
                 self.notify(format!("Cannot open photo: {e}"));
@@ -480,18 +562,31 @@ impl PhotoDeckApp {
 
     fn close_editor(&mut self) {
         self.editor_media.cancel_and_clear();
+        self.video_player.clear();
         self.mode = ViewMode::Library;
         self.crop.active = false;
         self.canvas_tool = CanvasTool::None;
         self.retouch_drag_dst = None;
         self.space_holding_orig = false;
+        self.editor_zoom = 1.0;
+        self.editor_pan = Vec2::ZERO;
     }
 
-    fn refresh_editor_media(&mut self, clear_current: bool, ctx: &egui::Context) {
+    fn refresh_editor_media(&mut self, ctx: &egui::Context) {
         let Some(p) = self.current_photo.clone() else {
             return;
         };
+        if p.kind == MediaKind::Video {
+            self.editor_media.cancel_and_clear();
+            if let Some(src) = self.backend.media_source(&p) {
+                self.video_player.open(&p.id, src, ctx);
+            }
+            return;
+        }
+        self.video_player.clear();
+
         let show_orig = self.space_holding_orig || self.compare_mode == CompareMode::Original;
+        let want_hist = self.mode == ViewMode::Editor;
         match self.compare_mode {
             CompareMode::AA if !self.space_holding_orig => {
                 self.editor_media
@@ -503,8 +598,15 @@ impl PhotoDeckApp {
                     .request_compare(p, false, partner, false, &self.backend, ctx);
             }
             _ => {
-                self.editor_media
-                    .request_single(p, show_orig, clear_current, &self.backend, ctx);
+                let fallback = self.thumbs.get(&p).cloned();
+                self.editor_media.request_single(
+                    p,
+                    show_orig,
+                    fallback,
+                    want_hist,
+                    &self.backend,
+                    ctx,
+                );
             }
         }
     }
@@ -563,11 +665,12 @@ impl PhotoDeckApp {
             self.caption_buf = details.summary.caption.clone();
             self.photo_by_id
                 .insert(details.summary.id.clone(), details.summary.clone());
-            self.current_photo = Some(details.summary.clone());
+            let pid = details.summary.id.clone();
+            self.current_photo = Some(details.summary);
             self.current_exif = details.exif;
             self.current_ops = details.edits.ops;
-            self.editor_media
-                .request_single(details.summary, false, true, &self.backend, ctx);
+            self.refresh_editor_media(ctx);
+            self.prefetch_around(&pid, ctx);
         }
     }
 
@@ -577,13 +680,16 @@ impl PhotoDeckApp {
         };
         match rx.try_recv() {
             Ok(Ok(img)) => {
-                // Only apply if user hasn't already navigated to another photo
                 if self.editor_media.main_tex.is_none() {
                     let tex = ctx.load_texture(
                         "quick-instant-0",
                         img,
                         egui::TextureOptions::LINEAR,
                     );
+                    if let Some(p) = &self.current_photo {
+                        self.editor_media
+                            .insert_cached_preview(preview_cache_key(p, false), tex.clone());
+                    }
                     self.editor_media.main_tex = Some(tex);
                     self.editor_media.loading = false;
                     self.editor_media.error = None;
@@ -591,7 +697,16 @@ impl PhotoDeckApp {
                 self.quick_preload_rx = None;
             }
             Ok(Err(e)) => {
-                if self.editor_media.main_tex.is_none() {
+                if e == "__VIDEO__" {
+                    // Video file opened directly in QuickView: start inline player as soon as path is known
+                    if let Some(path) = self.pending_open_photo.clone() {
+                        self.video_player.open(
+                            "quick-initial-video",
+                            path.to_string_lossy().to_string(),
+                            ctx,
+                        );
+                    }
+                } else if self.editor_media.main_tex.is_none() {
                     self.editor_media.error = Some(e);
                     self.editor_media.loading = false;
                 }
@@ -648,7 +763,7 @@ impl PhotoDeckApp {
         ) {
             Ok(updated) => {
                 self.on_photo_updated(updated, false, ctx);
-                self.refresh_editor_media(false, ctx);
+                self.refresh_editor_media(ctx);
             }
             Err(e) => self.notify(format!("Edit failed: {e}")),
         }
@@ -656,6 +771,7 @@ impl PhotoDeckApp {
 
     fn on_photo_updated(&mut self, summary: PhotoSummary, refresh_media: bool, ctx: &egui::Context) {
         self.thumbs.invalidate_photo(&summary.id);
+        self.editor_media.invalidate_photo(&summary.id);
         self.photo_by_id
             .insert(summary.id.clone(), summary.clone());
         if let Some(slot) = self.photos.iter_mut().find(|p| p.id == summary.id) {
@@ -666,7 +782,7 @@ impl PhotoDeckApp {
                 let changed = cur.edit_hash != summary.edit_hash || cur.mtime != summary.mtime;
                 self.current_photo = Some(summary);
                 if refresh_media && changed {
-                    self.refresh_editor_media(false, ctx);
+                    self.refresh_editor_media(ctx);
                 }
             }
         }
@@ -790,18 +906,31 @@ impl PhotoDeckApp {
                     },
                 ) {
                     self.caption_buf = details.summary.caption.clone();
+                    let pid = details.summary.id.clone();
+                    let is_vid = details.summary.kind == MediaKind::Video;
                     self.current_photo = Some(details.summary.clone());
                     self.current_exif = details.exif;
                     self.current_ops = details.edits.ops;
-                    if self.editor_media.main_tex.is_none() && self.quick_preload_rx.is_none() {
+                    if is_vid {
+                        if let Some(src) = self.backend.media_source(&details.summary) {
+                            self.video_player.open(&pid, src, ctx);
+                        }
+                    } else if let Some(tex) = self.editor_media.main_tex.clone() {
+                        // Store the already-loaded instant texture into LRU so going back is 0ms!
+                        self.editor_media
+                            .insert_cached_preview(preview_cache_key(&details.summary, false), tex);
+                    } else if self.quick_preload_rx.is_none() {
                         self.editor_media.request_single(
                             details.summary,
                             false,
+                            None,
                             false,
                             &self.backend,
                             ctx,
                         );
                     }
+                    // Immediately warm neighbors (next & prev) so Left/Right is instant!
+                    self.prefetch_around(&pid, ctx);
                 }
             } else {
                 self.open_editor(&found.id, CompareMode::None, None, ctx);
@@ -838,15 +967,22 @@ impl PhotoDeckApp {
 
         match self.mode {
             ViewMode::QuickView => {
-                let (e_key, plus_key, minus_key, zero_key) = ctx.input(|i| {
+                let (e_key, plus_key, minus_key, zero_key, space_pressed) = ctx.input(|i| {
                     (
                         i.key_pressed(Key::E) && !i.modifiers.ctrl && !i.modifiers.command,
                         i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals),
                         i.key_pressed(Key::Minus),
                         i.key_pressed(Key::Num0),
+                        i.key_pressed(Key::Space),
                     )
                 });
+                let is_video = self
+                    .current_photo
+                    .as_ref()
+                    .is_some_and(|p| p.kind == MediaKind::Video)
+                    || self.video_player.meta.is_some();
                 if esc {
+                    self.video_player.clear();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     return;
                 }
@@ -862,10 +998,15 @@ impl PhotoDeckApp {
                 if s_key {
                     self.toggle_star(ctx);
                 }
+                if ctrl_c {
+                    if let Some(cur) = self.current_photo.clone() {
+                        self.copy_photo_to_clipboard(&cur);
+                    }
+                }
                 if plus_key {
-                    self.quick_zoom = (self.quick_zoom * 1.25).clamp(0.4, 8.0);
+                    self.quick_zoom = (self.quick_zoom * 1.25).max(0.05);
                 } else if minus_key {
-                    self.quick_zoom = (self.quick_zoom / 1.25).clamp(0.4, 8.0);
+                    self.quick_zoom = (self.quick_zoom / 1.25).max(0.05);
                     if self.quick_zoom <= 1.0 {
                         self.quick_pan = Vec2::ZERO;
                     }
@@ -873,12 +1014,23 @@ impl PhotoDeckApp {
                     self.quick_zoom = 1.0;
                     self.quick_pan = Vec2::ZERO;
                 }
-                if space_down != self.space_holding_orig {
+                if is_video {
+                    if space_pressed {
+                        self.video_player.toggle_play(ctx);
+                    }
+                } else if space_down != self.space_holding_orig {
                     self.space_holding_orig = space_down;
-                    self.refresh_editor_media(false, ctx);
+                    self.refresh_editor_media(ctx);
                 }
             }
             ViewMode::Library => {
+                if ctrl_c {
+                    if let Some(id) = self.selected_id.clone() {
+                        if let Some(p) = self.photo_by_id.get(&id).cloned() {
+                            self.copy_photo_to_clipboard(&p);
+                        }
+                    }
+                }
                 if enter {
                     if let Some(id) = self.selected_id.clone() {
                         self.open_editor(&id, CompareMode::None, None, ctx);
@@ -930,8 +1082,9 @@ impl PhotoDeckApp {
                     }
                 }
                 if ctrl_c {
-                    self.clipboard_ops = Some(self.current_ops.clone());
-                    self.notify(format!("Copied {} effect(s)", self.current_ops.len()));
+                    if let Some(cur) = self.current_photo.clone() {
+                        self.copy_photo_to_clipboard(&cur);
+                    }
                 }
                 if ctrl_v {
                     if let Some(clip) = self.clipboard_ops.clone() {
@@ -941,9 +1094,17 @@ impl PhotoDeckApp {
                         self.notify("Pasted effects");
                     }
                 }
-                if space_down != self.space_holding_orig {
+                let is_video = self
+                    .current_photo
+                    .as_ref()
+                    .is_some_and(|p| p.kind == MediaKind::Video);
+                if is_video {
+                    if ctx.input(|i| i.key_pressed(Key::Space)) {
+                        self.video_player.toggle_play(ctx);
+                    }
+                } else if space_down != self.space_holding_orig {
                     self.space_holding_orig = space_down;
-                    self.refresh_editor_media(false, ctx);
+                    self.refresh_editor_media(ctx);
                 }
             }
         }
@@ -1606,7 +1767,7 @@ impl PhotoDeckApp {
                                 ) {
                                     self.current_ops.clear();
                                     self.on_photo_updated(updated, false, ctx);
-                                    self.refresh_editor_media(false, ctx);
+                                    self.refresh_editor_media(ctx);
                                 }
                             }
                             if ui
@@ -1789,8 +1950,30 @@ impl PhotoDeckApp {
 
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if !is_video {
-                                    if toggle_chip(ui, "1:1", self.zoom_1to1, "Toggle 1:1 zoom").clicked() {
+                                    if ui.button("📋 Copy").on_hover_text("Copy image to clipboard (Ctrl+C)").clicked() {
+                                        self.copy_photo_to_clipboard(&p);
+                                    }
+                                    if ui.small_button("+").on_hover_text("Zoom in (unlimited)").clicked() {
+                                        self.zoom_1to1 = false;
+                                        self.editor_zoom = (self.editor_zoom * 1.25).max(0.05);
+                                    }
+                                    let z_lbl = format!("{}%", (self.editor_zoom * 100.0).round());
+                                    if ui.small_button(z_lbl).on_hover_text("Reset fit zoom").clicked() {
+                                        self.zoom_1to1 = false;
+                                        self.editor_zoom = 1.0;
+                                        self.editor_pan = Vec2::ZERO;
+                                    }
+                                    if ui.small_button("−").on_hover_text("Zoom out").clicked() {
+                                        self.zoom_1to1 = false;
+                                        self.editor_zoom = (self.editor_zoom / 1.25).max(0.05);
+                                        if self.editor_zoom <= 1.0 {
+                                            self.editor_pan = Vec2::ZERO;
+                                        }
+                                    }
+                                    if toggle_chip(ui, "1:1", self.zoom_1to1, "Toggle 1:1 native pixels").clicked() {
                                         self.zoom_1to1 = !self.zoom_1to1;
+                                        self.editor_zoom = 1.0;
+                                        self.editor_pan = Vec2::ZERO;
                                     }
                                     if toggle_chip(ui, "A/B", self.compare_mode == CompareMode::AB, "Side-by-side two photos").clicked() {
                                         self.compare_mode = if self.compare_mode == CompareMode::AB {
@@ -1798,7 +1981,7 @@ impl PhotoDeckApp {
                                         } else {
                                             CompareMode::AB
                                         };
-                                        self.refresh_editor_media(false, ctx);
+                                        self.refresh_editor_media(ctx);
                                     }
                                     if toggle_chip(ui, "A/A", self.compare_mode == CompareMode::AA, "Original vs Edited").clicked() {
                                         self.compare_mode = if self.compare_mode == CompareMode::AA {
@@ -1806,7 +1989,7 @@ impl PhotoDeckApp {
                                         } else {
                                             CompareMode::AA
                                         };
-                                        self.refresh_editor_media(false, ctx);
+                                        self.refresh_editor_media(ctx);
                                     }
                                     if toggle_chip(ui, "Original", self.compare_mode == CompareMode::Original, "Hold Space for original").clicked() {
                                         self.compare_mode = if self.compare_mode == CompareMode::Original {
@@ -1814,7 +1997,7 @@ impl PhotoDeckApp {
                                         } else {
                                             CompareMode::Original
                                         };
-                                        self.refresh_editor_media(false, ctx);
+                                        self.refresh_editor_media(ctx);
                                     }
                                     if ui.button("↻").on_hover_text("Rotate CW").clicked() {
                                         self.rotate(1, ctx);
@@ -1883,6 +2066,13 @@ impl PhotoDeckApp {
         ctx: &egui::Context,
     ) {
         let pad_rect = stage_rect.shrink(14.0);
+
+        // Inline native GPU Video Playback inside Studio Editor
+        if p.kind == MediaKind::Video {
+            self.draw_inline_video_stage(ui, stage_rect, pad_rect, p, ctx);
+            return;
+        }
+
         if let Some(err) = &self.editor_media.error {
             let painter = ui.painter_at(stage_rect);
             painter.text(
@@ -1941,7 +2131,35 @@ impl PhotoDeckApp {
                     ui.image((tex.id(), sz));
                 });
             } else {
-                let img_rect = fit_rect(pad_rect, tex.size_vec2());
+                // Unlimited smooth wheel zoom + drag-to-pan in Studio Editor when no canvas tool is active
+                if !self.crop.active && self.canvas_tool == CanvasTool::None {
+                    if stage_rect.contains(ui.input(|i| i.pointer.hover_pos().unwrap_or(Pos2::new(-1.0, -1.0)))) {
+                        let sy = ui.input(|i| i.smooth_scroll_delta.y);
+                        if sy.abs() > 0.1 {
+                            let factor = if sy > 0.0 { 1.15 } else { 1.0 / 1.15 };
+                            self.editor_zoom = (self.editor_zoom * factor).max(0.05);
+                            if self.editor_zoom <= 1.0 {
+                                self.editor_pan = Vec2::ZERO;
+                            }
+                        }
+                    }
+                    let pan_resp = ui.interact(stage_rect, egui::Id::new("editor_pan"), Sense::click_and_drag());
+                    if pan_resp.dragged() && self.editor_zoom > 1.01 {
+                        self.editor_pan += pan_resp.drag_delta();
+                    } else if pan_resp.double_clicked() {
+                        if self.editor_zoom > 1.1 {
+                            self.editor_zoom = 1.0;
+                            self.editor_pan = Vec2::ZERO;
+                        } else {
+                            self.editor_zoom = 2.0;
+                        }
+                    }
+                }
+                let base_rect = fit_rect(pad_rect, tex.size_vec2());
+                let img_rect = Rect::from_center_size(
+                    pad_rect.center() + self.editor_pan,
+                    base_rect.size() * self.editor_zoom,
+                );
                 let painter = ui.painter_at(stage_rect);
                 painter.image(
                     tex.id(),
@@ -2825,12 +3043,113 @@ impl PhotoDeckApp {
         }
     }
 
+    fn draw_inline_video_stage(
+        &mut self,
+        ui: &mut egui::Ui,
+        stage_rect: Rect,
+        pad_rect: Rect,
+        p: &PhotoSummary,
+        ctx: &egui::Context,
+    ) {
+        let ctrl_h = 44.0;
+        let vid_rect = Rect::from_min_max(
+            pad_rect.min,
+            Pos2::new(pad_rect.right(), (pad_rect.bottom() - ctrl_h).max(pad_rect.top() + 80.0)),
+        );
+        let painter = ui.painter_at(stage_rect);
+        if let Some(err) = &self.video_player.error {
+            painter.text(
+                vid_rect.center() - Vec2::new(0.0, 10.0),
+                Align2::CENTER_CENTER,
+                format!("Inline playback error: {err}"),
+                egui::FontId::proportional(13.5),
+                Color32::WHITE,
+            );
+            painter.text(
+                vid_rect.center() + Vec2::new(0.0, 12.0),
+                Align2::CENTER_CENTER,
+                "Use 'Play in System Player' on the right panel.",
+                egui::FontId::proportional(12.0),
+                MUTED,
+            );
+        } else if let Some(tex) = &self.video_player.texture {
+            draw_fit_image(&painter, vid_rect, tex);
+            let click_resp = ui.interact(vid_rect, egui::Id::new("vid_stage_click"), Sense::click());
+            if click_resp.clicked() {
+                self.video_player.toggle_play(ctx);
+            }
+        } else {
+            painter.text(
+                vid_rect.center(),
+                Align2::CENTER_CENTER,
+                format!("Starting video {}…", p.filename),
+                egui::FontId::proportional(14.0),
+                MUTED,
+            );
+        }
+
+        // Inline playback control bar
+        let bar_rect = Rect::from_min_max(
+            Pos2::new(pad_rect.left(), vid_rect.bottom() + 6.0),
+            pad_rect.max,
+        );
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
+        Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(18, 23, 33, 235))
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 6))
+            .show(&mut child, |ui| {
+                ui.horizontal(|ui| {
+                    let play_lbl = if self.video_player.playing { "⏸ Pause" } else { "▶ Play" };
+                    if accent_button(ui, play_lbl).clicked() {
+                        self.video_player.toggle_play(ctx);
+                    }
+                    let mute_lbl = if self.video_player.muted { "🔇" } else { "🔊" };
+                    if ui.button(mute_lbl).on_hover_text("Toggle audio").clicked() {
+                        self.video_player.toggle_mute(ctx);
+                    }
+                    let dur = self
+                        .video_player
+                        .meta
+                        .as_ref()
+                        .map(|m| m.duration_sec)
+                        .unwrap_or(0.0);
+                    let mut pos = self.video_player.position_sec;
+                    ui.label(
+                        RichText::new(format!(
+                            "{} / {}",
+                            format_timecode(pos),
+                            format_timecode(dur)
+                        ))
+                        .monospace()
+                        .size(11.5)
+                        .color(MUTED),
+                    );
+                    if dur > 0.1 {
+                        let slider_w = (ui.available_width() - 16.0).max(80.0);
+                        ui.spacing_mut().slider_width = slider_w;
+                        let s = ui.add(egui::Slider::new(&mut pos, 0.0..=dur).show_value(false));
+                        if s.drag_stopped() || (s.changed() && !s.dragged()) {
+                            self.video_player.seek(pos, ctx);
+                        }
+                    }
+                });
+            });
+    }
+
     fn draw_quick_view(&mut self, ctx: &egui::Context) {
         let mut close_requested = false;
         let mut open_studio_requested = false;
+        let mut copy_requested = false;
         let mut nav_delta: isize = 0;
 
         let cur_photo = self.current_photo.clone();
+        let is_video = cur_photo
+            .as_ref()
+            .is_some_and(|p| p.kind == MediaKind::Video)
+            || self.video_player.meta.is_some()
+            || self.video_player.texture.is_some();
         let filename = cur_photo
             .as_ref()
             .map(|p| p.filename.clone())
@@ -2851,31 +3170,40 @@ impl PhotoDeckApp {
             )
             .show(ctx, |ui| {
                 let full_rect = ui.max_rect();
-                // Reserve bottom strip for floating pill so backdrop clicks there don't dismiss
-                let hud_safe_bottom = 84.0;
+                let hud_safe_bottom = 88.0;
                 let view_rect = Rect::from_min_max(
                     full_rect.min + Vec2::new(48.0, 28.0),
                     Pos2::new(full_rect.right() - 48.0, (full_rect.bottom() - hud_safe_bottom).max(120.0)),
                 );
 
-                // Smooth mouse-wheel zoom
+                // Unlimited smooth mouse-wheel zoom (no upper cap!)
                 let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
                 if scroll_y.abs() > 0.1 {
-                    let factor = if scroll_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
-                    self.quick_zoom = (self.quick_zoom * factor).clamp(0.4, 8.0);
+                    let factor = if scroll_y > 0.0 { 1.15 } else { 1.0 / 1.15 };
+                    self.quick_zoom = (self.quick_zoom * factor).max(0.05);
                     if self.quick_zoom <= 1.0 {
                         self.quick_pan = Vec2::ZERO;
                     }
                 }
 
                 let mut img_rect_drawn: Option<Rect> = None;
+                let active_tex = if is_video {
+                    self.video_player.texture.clone()
+                } else {
+                    self.editor_media.main_tex.clone()
+                };
+                let active_err = if is_video {
+                    self.video_player.error.clone()
+                } else {
+                    self.editor_media.error.clone()
+                };
 
-                if let Some(err) = &self.editor_media.error {
+                if let Some(err) = active_err {
                     let painter = ui.painter_at(full_rect);
                     painter.text(
                         view_rect.center() - Vec2::new(0.0, 12.0),
                         Align2::CENTER_CENTER,
-                        "Cannot display photo",
+                        "Cannot display media",
                         egui::FontId::proportional(18.0),
                         Color32::WHITE,
                     );
@@ -2886,7 +3214,7 @@ impl PhotoDeckApp {
                         egui::FontId::proportional(12.5),
                         MUTED,
                     );
-                } else if let Some(tex) = self.editor_media.main_tex.clone() {
+                } else if let Some(tex) = active_tex {
                     let base_rect = fit_rect(view_rect, tex.size_vec2());
                     let scaled_sz = base_rect.size() * self.quick_zoom;
                     let img_rect = Rect::from_center_size(
@@ -2895,7 +3223,6 @@ impl PhotoDeckApp {
                     );
                     img_rect_drawn = Some(img_rect);
 
-                    // Soft drop shadow behind floating photo
                     let painter = ui.painter_at(full_rect);
                     painter.rect_filled(
                         img_rect.expand(4.0).translate(Vec2::new(0.0, 8.0)),
@@ -2915,7 +3242,7 @@ impl PhotoDeckApp {
                         StrokeKind::Outside,
                     );
 
-                    if self.space_holding_orig {
+                    if !is_video && self.space_holding_orig {
                         draw_tag(
                             &painter,
                             Pos2::new(full_rect.center().x - 36.0, full_rect.top() + 18.0),
@@ -2943,14 +3270,12 @@ impl PhotoDeckApp {
                     Vec2::new(44.0, 64.0),
                 );
 
-                // Backdrop click-to-dismiss + photo drag-to-pan / double-click zoom
                 let stage_sense = ui.interact(
                     Rect::from_min_max(full_rect.min, Pos2::new(full_rect.right(), full_rect.bottom() - hud_safe_bottom)),
                     egui::Id::new("qv_backdrop"),
                     Sense::click_and_drag(),
                 );
 
-                // Subtle edge navigation arrows when multiple photos exist in folder (above backdrop!)
                 let mut hit_nav = false;
                 if self.photos.len() > 1 {
                     let l_resp = ui.interact(left_zone, egui::Id::new("qv_prev"), Sense::click());
@@ -2998,7 +3323,9 @@ impl PhotoDeckApp {
                         let on_photo = img_rect_drawn.is_some_and(|r| r.contains(pos));
                         let on_nav = self.photos.len() > 1
                             && (left_zone.contains(pos) || right_zone.contains(pos));
-                        if !on_photo && !on_nav {
+                        if on_photo && is_video {
+                            self.video_player.toggle_play(ctx);
+                        } else if !on_photo && !on_nav {
                             close_requested = true;
                         }
                     }
@@ -3035,27 +3362,60 @@ impl PhotoDeckApp {
                             ui.separator();
                             ui.label(RichText::new(&filename).strong().size(12.5).color(Color32::WHITE));
                             ui.separator();
-                            if ui.small_button("−").on_hover_text("Zoom out (-)").clicked() {
-                                self.quick_zoom = (self.quick_zoom / 1.25).clamp(0.4, 8.0);
-                                if self.quick_zoom <= 1.0 {
+
+                            if is_video {
+                                let play_lbl = if self.video_player.playing { "⏸" } else { "▶" };
+                                if ui.small_button(play_lbl).on_hover_text("Play / Pause (Space)").clicked() {
+                                    self.video_player.toggle_play(ctx);
+                                }
+                                let mute_lbl = if self.video_player.muted { "🔇" } else { "🔊" };
+                                if ui.small_button(mute_lbl).on_hover_text("Mute / Unmute").clicked() {
+                                    self.video_player.toggle_mute(ctx);
+                                }
+                                let dur = self.video_player.meta.as_ref().map(|m| m.duration_sec).unwrap_or(0.0);
+                                let mut pos = self.video_player.position_sec;
+                                ui.label(
+                                    RichText::new(format!("{}/{}", format_timecode(pos), format_timecode(dur)))
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(MUTED),
+                                );
+                                if dur > 0.1 {
+                                    ui.spacing_mut().slider_width = 110.0;
+                                    let s = ui.add(egui::Slider::new(&mut pos, 0.0..=dur).show_value(false));
+                                    if s.drag_stopped() || (s.changed() && !s.dragged()) {
+                                        self.video_player.seek(pos, ctx);
+                                    }
+                                }
+                            } else {
+                                if ui.small_button("−").on_hover_text("Zoom out (-)").clicked() {
+                                    self.quick_zoom = (self.quick_zoom / 1.25).max(0.05);
+                                    if self.quick_zoom <= 1.0 {
+                                        self.quick_pan = Vec2::ZERO;
+                                    }
+                                }
+                                let zoom_lbl = format!("{}%", (self.quick_zoom * 100.0).round());
+                                if ui.small_button(zoom_lbl).on_hover_text("Reset fit (0)").clicked() {
+                                    self.quick_zoom = 1.0;
                                     self.quick_pan = Vec2::ZERO;
                                 }
+                                if ui.small_button("+").on_hover_text("Zoom in (unlimited)").clicked() {
+                                    self.quick_zoom = (self.quick_zoom * 1.25).max(0.05);
+                                }
                             }
-                            let zoom_lbl = format!("{}%", (self.quick_zoom * 100.0).round());
-                            if ui.small_button(zoom_lbl).on_hover_text("Reset fit (0)").clicked() {
-                                self.quick_zoom = 1.0;
-                                self.quick_pan = Vec2::ZERO;
-                            }
-                            if ui.small_button("+").on_hover_text("Zoom in (+)").clicked() {
-                                self.quick_zoom = (self.quick_zoom * 1.25).clamp(0.4, 8.0);
-                            }
+
                             if cur_photo.is_some() {
                                 ui.separator();
-                                if ui.small_button("↺").on_hover_text("Rotate CCW").clicked() {
-                                    self.rotate(3, ctx);
-                                }
-                                if ui.small_button("↻").on_hover_text("Rotate CW").clicked() {
-                                    self.rotate(1, ctx);
+                                if !is_video {
+                                    if ui.small_button("📋 Copy").on_hover_text("Copy image to clipboard (Ctrl+C)").clicked() {
+                                        copy_requested = true;
+                                    }
+                                    if ui.small_button("↺").on_hover_text("Rotate CCW").clicked() {
+                                        self.rotate(3, ctx);
+                                    }
+                                    if ui.small_button("↻").on_hover_text("Rotate CW").clicked() {
+                                        self.rotate(1, ctx);
+                                    }
                                 }
                                 if toggle_chip(ui, if is_starred { "★" } else { "☆" }, is_starred, "Star (S)").clicked() {
                                     self.toggle_star(ctx);
@@ -3072,12 +3432,18 @@ impl PhotoDeckApp {
                     });
             });
 
+        if copy_requested {
+            if let Some(p) = cur_photo {
+                self.copy_photo_to_clipboard(&p);
+            }
+        }
         if nav_delta != 0 {
             self.navigate(nav_delta, ctx);
         }
         if open_studio_requested {
             self.enter_studio_from_quick(ctx);
         } else if close_requested {
+            self.video_player.clear();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -3121,6 +3487,7 @@ impl eframe::App for PhotoDeckApp {
             self.thumbs.poll(ctx);
         }
         self.editor_media.poll(ctx);
+        self.video_player.poll(ctx);
         self.handle_shortcuts(ctx);
 
         if self.mode == ViewMode::QuickView {
@@ -3141,6 +3508,7 @@ impl eframe::App for PhotoDeckApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.video_player.clear();
         self.backend.shutdown();
     }
 }

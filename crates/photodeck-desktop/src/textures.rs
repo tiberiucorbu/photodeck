@@ -5,13 +5,14 @@ use std::sync::{mpsc, Arc};
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use image::RgbaImage;
 use parking_lot::Mutex;
-use photodeck_proto::{Histogram, PhotoSummary};
+use photodeck_proto::{Histogram, MediaKind, PhotoSummary};
 
 use crate::backend::DesktopBackend;
 
 pub const THUMB_PX: u32 = 360;
 pub const PREVIEW_PX: u32 = 1600;
 const MAX_GPU_THUMBS: usize = 420;
+const MAX_GPU_PREVIEWS: usize = 16;
 
 pub fn rgba_to_color_image(img: RgbaImage) -> ColorImage {
     let size = [img.width() as usize, img.height() as usize];
@@ -20,6 +21,16 @@ pub fn rgba_to_color_image(img: RgbaImage) -> ColorImage {
 
 pub fn thumb_cache_key(p: &PhotoSummary) -> String {
     format!("{}:{}:{}", p.id, p.edit_hash, p.mtime)
+}
+
+pub fn preview_cache_key(p: &PhotoSummary, original: bool) -> String {
+    format!(
+        "{}:{}:{}:{}",
+        p.id,
+        p.edit_hash,
+        p.mtime,
+        if original { "o" } else { "e" }
+    )
 }
 
 struct ThumbJob {
@@ -82,7 +93,6 @@ impl ThumbManager {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
-        // Upload up to 12 finished thumbnails per frame to keep UI silky smooth
         for _ in 0..12 {
             match self.rx.try_recv() {
                 Ok(ThumbResult::Ready { key, image }) => {
@@ -140,7 +150,6 @@ impl ThumbManager {
                 });
                 added = true;
             }
-            // Keep queue bounded when user scrubs rapidly through 50k photos
             if q.len() > 160 {
                 let drop_n = q.len() - 120;
                 for dropped in q.drain(0..drop_n) {
@@ -209,7 +218,12 @@ pub enum EditorLoadMsg {
     Image {
         req_id: u64,
         slot: PreviewSlot,
+        cache_key: String,
         result: Result<ColorImage, String>,
+    },
+    Prefetch {
+        cache_key: String,
+        image: Option<ColorImage>,
     },
     Histogram {
         req_id: u64,
@@ -217,7 +231,8 @@ pub enum EditorLoadMsg {
     },
 }
 
-/// Priority latest-wins loader for the 1-up studio editor (prevents stale image race conditions).
+/// Priority latest-wins loader for the 1-up studio editor & Quick Viewer with a GPU Preview LRU
+/// and automatic background neighbor prefetching so Left/Right navigation is instant (0ms).
 pub struct EditorMediaLoader {
     pub req_id: u64,
     pub main_tex: Option<TextureHandle>,
@@ -226,6 +241,11 @@ pub struct EditorMediaLoader {
     pub histogram: Option<Histogram>,
     pub error: Option<String>,
     pub loading: bool,
+
+    preview_cache: HashMap<String, TextureHandle>,
+    preview_lru: VecDeque<String>,
+    prefetch_inflight: HashSet<String>,
+
     tx: mpsc::Sender<EditorLoadMsg>,
     rx: mpsc::Receiver<EditorLoadMsg>,
 }
@@ -241,6 +261,9 @@ impl EditorMediaLoader {
             histogram: None,
             error: None,
             loading: false,
+            preview_cache: HashMap::new(),
+            preview_lru: VecDeque::new(),
+            prefetch_inflight: HashSet::new(),
             tx,
             rx,
         }
@@ -256,27 +279,104 @@ impl EditorMediaLoader {
         self.loading = false;
     }
 
+    pub fn clear_all_cache(&mut self) {
+        self.cancel_and_clear();
+        self.preview_cache.clear();
+        self.preview_lru.clear();
+        self.prefetch_inflight.clear();
+    }
+
+    pub fn invalidate_photo(&mut self, photo_id: &str) {
+        let prefix = format!("{photo_id}:");
+        self.preview_cache.retain(|k, _| !k.starts_with(&prefix));
+        self.preview_lru.retain(|k| !k.starts_with(&prefix));
+        self.prefetch_inflight.retain(|k| !k.starts_with(&prefix));
+    }
+
+    pub fn insert_cached_preview(&mut self, key: String, tex: TextureHandle) {
+        self.preview_cache.insert(key.clone(), tex);
+        self.preview_lru.retain(|k| k != &key);
+        self.preview_lru.push_front(key);
+        while self.preview_lru.len() > MAX_GPU_PREVIEWS {
+            if let Some(old) = self.preview_lru.pop_back() {
+                self.preview_cache.remove(&old);
+            }
+        }
+    }
+
     pub fn request_single(
         &mut self,
         photo: PhotoSummary,
         original: bool,
-        clear_current: bool,
+        fallback_thumb: Option<TextureHandle>,
+        want_histogram: bool,
         backend: &DesktopBackend,
         ctx: &egui::Context,
     ) {
         self.req_id = self.req_id.wrapping_add(1);
         let rid = self.req_id;
-        if clear_current {
-            self.main_tex = None;
-            self.histogram = None;
-        }
+        let key = preview_cache_key(&photo, original);
+
         self.left_tex = None;
         self.right_tex = None;
         self.error = None;
-        self.loading = true;
 
-        self.spawn_image(rid, PreviewSlot::Main, photo.clone(), original, backend, ctx);
-        self.spawn_histogram(rid, photo, backend, ctx);
+        if want_histogram {
+            self.spawn_histogram(rid, photo.clone(), backend, ctx);
+        }
+
+        // 0ms instant hit from GPU Preview LRU (prefetched neighbor or recently visited photo!)
+        if let Some(tex) = self.preview_cache.get(&key).cloned() {
+            self.main_tex = Some(tex);
+            self.loading = false;
+            self.preview_lru.retain(|k| k != &key);
+            self.preview_lru.push_front(key);
+            return;
+        }
+
+        // Show cached thumbnail immediately if available (no jarring blank "Loading…" flash!)
+        if let Some(thumb) = fallback_thumb {
+            self.main_tex = Some(thumb);
+        } else {
+            self.main_tex = None;
+        }
+        self.loading = true;
+        self.spawn_image(rid, PreviewSlot::Main, key, photo, original, backend, ctx);
+    }
+
+    /// Background-prefetch neighbor photos (next, prev, next+1) into the GPU Preview LRU so
+    /// Left/Right navigation is instant with zero "Loading…" screen.
+    pub fn prefetch_neighbors(
+        &mut self,
+        neighbors: &[PhotoSummary],
+        backend: &DesktopBackend,
+        ctx: &egui::Context,
+    ) {
+        for p in neighbors {
+            if p.kind == MediaKind::Video {
+                continue;
+            }
+            let key = preview_cache_key(p, false);
+            if self.preview_cache.contains_key(&key) || self.prefetch_inflight.contains(&key) {
+                continue;
+            }
+            self.prefetch_inflight.insert(key.clone());
+            let photo = p.clone();
+            let tx = self.tx.clone();
+            let backend = backend.clone();
+            let ctx = ctx.clone();
+            rayon::spawn(move || {
+                let image = backend
+                    .load_preview_rgba(&photo, false, PREVIEW_PX)
+                    .ok()
+                    .map(rgba_to_color_image);
+                let _ = tx.send(EditorLoadMsg::Prefetch {
+                    cache_key: key,
+                    image,
+                });
+                ctx.request_repaint();
+            });
+        }
     }
 
     pub fn request_compare(
@@ -296,8 +396,34 @@ impl EditorMediaLoader {
         self.error = None;
         self.loading = true;
 
-        self.spawn_image(rid, PreviewSlot::CompareLeft, left_photo.clone(), left_orig, backend, ctx);
-        self.spawn_image(rid, PreviewSlot::CompareRight, right_photo, right_orig, backend, ctx);
+        let lkey = preview_cache_key(&left_photo, left_orig);
+        let rkey = preview_cache_key(&right_photo, right_orig);
+        if let Some(t) = self.preview_cache.get(&lkey).cloned() {
+            self.left_tex = Some(t);
+        } else {
+            self.spawn_image(
+                rid,
+                PreviewSlot::CompareLeft,
+                lkey,
+                left_photo.clone(),
+                left_orig,
+                backend,
+                ctx,
+            );
+        }
+        if let Some(t) = self.preview_cache.get(&rkey).cloned() {
+            self.right_tex = Some(t);
+        } else {
+            self.spawn_image(
+                rid,
+                PreviewSlot::CompareRight,
+                rkey,
+                right_photo,
+                right_orig,
+                backend,
+                ctx,
+            );
+        }
         self.spawn_histogram(rid, left_photo, backend, ctx);
     }
 
@@ -305,6 +431,7 @@ impl EditorMediaLoader {
         &self,
         rid: u64,
         slot: PreviewSlot,
+        cache_key: String,
         photo: PhotoSummary,
         original: bool,
         backend: &DesktopBackend,
@@ -320,6 +447,7 @@ impl EditorMediaLoader {
             let _ = tx.send(EditorLoadMsg::Image {
                 req_id: rid,
                 slot,
+                cache_key,
                 result,
             });
             ctx.request_repaint();
@@ -352,27 +480,34 @@ impl EditorMediaLoader {
                 EditorLoadMsg::Image {
                     req_id,
                     slot,
+                    cache_key,
                     result,
                 } => {
-                    if req_id != self.req_id {
-                        continue; // discard stale load!
-                    }
-                    self.loading = false;
-                    match result {
-                        Ok(img) => {
-                            let name = format!("editor-{slot:?}-{req_id}");
-                            let tex = ctx.load_texture(name, img, TextureOptions::LINEAR);
+                    if let Ok(img) = result {
+                        let tex = ctx.load_texture(&cache_key, img, TextureOptions::LINEAR);
+                        self.insert_cached_preview(cache_key, tex.clone());
+                        if req_id == self.req_id {
+                            self.loading = false;
                             match slot {
                                 PreviewSlot::Main => self.main_tex = Some(tex),
                                 PreviewSlot::CompareLeft => self.left_tex = Some(tex),
                                 PreviewSlot::CompareRight => self.right_tex = Some(tex),
                             }
                         }
-                        Err(e) => {
+                    } else if let Err(e) = result {
+                        if req_id == self.req_id {
+                            self.loading = false;
                             if slot == PreviewSlot::Main {
                                 self.error = Some(e);
                             }
                         }
+                    }
+                }
+                EditorLoadMsg::Prefetch { cache_key, image } => {
+                    self.prefetch_inflight.remove(&cache_key);
+                    if let Some(img) = image {
+                        let tex = ctx.load_texture(&cache_key, img, TextureOptions::LINEAR);
+                        self.insert_cached_preview(cache_key, tex);
                     }
                 }
                 EditorLoadMsg::Histogram { req_id, histogram } => {

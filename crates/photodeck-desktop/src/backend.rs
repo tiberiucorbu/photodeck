@@ -440,21 +440,25 @@ impl DesktopBackend {
         }
     }
 
+    /// Return a playable file path (local) or HTTP media URL (remote) for inline video playback.
+    pub fn media_source(&self, photo: &PhotoSummary) -> Option<String> {
+        match self {
+            DesktopBackend::Local(local) => local
+                .state
+                .library
+                .get_photo(&photo.id)
+                .map(|rec| rec.path.to_string_lossy().to_string()),
+            DesktopBackend::Remote(remote) => {
+                Some(format!("{}/api/media/{}", remote.base_url, photo.id))
+            }
+        }
+    }
+
     /// Open a local video file in the system's native media player (or print URL for remote).
     pub fn open_media_externally(&self, photo: &PhotoSummary) -> Result<(), String> {
-        let target = match self {
-            DesktopBackend::Local(local) => {
-                let rec = local
-                    .state
-                    .library
-                    .get_photo(&photo.id)
-                    .ok_or_else(|| "file not found".to_string())?;
-                rec.path.to_string_lossy().to_string()
-            }
-            DesktopBackend::Remote(remote) => {
-                format!("{}/api/media/{}", remote.base_url, photo.id)
-            }
-        };
+        let target = self
+            .media_source(photo)
+            .ok_or_else(|| "file not found".to_string())?;
         #[cfg(target_os = "macos")]
         {
             std::process::Command::new("open")
