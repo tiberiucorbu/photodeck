@@ -27,7 +27,7 @@ fast_image_resize = { version = "5", features = ["image"] }
 rawler = "0.8"
 rusqlite = { version = "0.35", features = ["bundled"] }
 tokio = { version = "1", features = ["full"] }
-axum = { version = "0.8", features = ["ws"] }
+axum = "0.8"
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["cors", "fs"] }
 clap = { version = "4", features = ["derive"] }

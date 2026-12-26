@@ -6,23 +6,26 @@ mod rpc;
 mod video;
 mod watcher;
 
+use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::extract::ws::{Message, WebSocket};
-use axum::extract::{Path, Query, Request, State, WebSocketUpgrade};
-use axum::http::{header, StatusCode};
-use axum::response::IntoResponse;
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use clap::Parser;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::stream::{self, Stream};
 use photodeck_proto::RpcRequest;
 use serde::Deserialize;
 use tokio::sync::broadcast;
 use tower::ServiceExt;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::cache::MediaCache;
@@ -44,13 +47,15 @@ const VENDOR_REACTIVE_EL: &str =
     include_str!("../../../ui/web/vendor/reactive-element/reactive-element.js");
 const VENDOR_CSS_TAG: &str = include_str!("../../../ui/web/vendor/reactive-element/css-tag.js");
 
+const SESSION_COOKIE_NAME: &str = "photodeck_token";
+
 #[derive(Parser, Debug)]
 #[command(
     name = "photodeck-headless",
-    about = "Headless photo library & non-destructive editing engine with JSON-RPC/WebSocket API and embedded browser-tab UI"
+    about = "Headless photo library & non-destructive editing engine with HTTP JSON-RPC + SSE API and embedded browser-tab UI"
 )]
 struct Cli {
-    /// Interface address to bind (use 0.0.0.0 on a LAN media server)
+    /// Interface address to bind (keep 127.0.0.1 behind an HTTPS reverse proxy)
     #[arg(long, default_value = "127.0.0.1")]
     bind: String,
 
@@ -82,6 +87,15 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     no_prewarm: bool,
 
+    /// Optional bearer/cookie auth token for all /api/* endpoints (or set PHOTODECK_TOKEN env var)
+    #[arg(long)]
+    token: Option<String>,
+
+    /// Explicit allowed CORS origin(s) for cross-origin web UIs (e.g. https://tiberiucorbu.github.io).
+    /// Omit for strict same-origin only.
+    #[arg(long = "allow-origin")]
+    allow_origins: Vec<String>,
+
     /// Root photo folders to scan and watch on startup
     roots: Vec<PathBuf>,
 }
@@ -89,6 +103,16 @@ struct Cli {
 #[derive(Deserialize)]
 struct SizeQuery {
     w: Option<u32>,
+}
+
+#[derive(Deserialize)]
+struct AuthBody {
+    token: String,
+}
+
+#[derive(Clone)]
+struct AuthConfig {
+    token: Option<Arc<String>>,
 }
 
 #[tokio::main]
@@ -157,16 +181,48 @@ async fn main() {
         prewarm_enabled: !cli.no_prewarm,
     });
 
-    let mut app = Router::new()
-        .route("/ws", get(ws_handler))
+    let auth_cfg = AuthConfig {
+        token: cli
+            .token
+            .or_else(|| std::env::var("PHOTODECK_TOKEN").ok())
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .map(Arc::new),
+    };
+
+    let api_routes = Router::new()
         .route("/api/rpc", post(http_rpc_handler))
+        .route("/api/events", get(sse_handler))
         .route("/api/thumb/{id}", get(thumb_handler))
         .route("/api/preview/{id}", get(preview_handler))
         .route("/api/original/{id}", get(original_handler))
         .route("/api/media/{id}", get(raw_media_handler))
         .route("/api/histogram/{id}", get(histogram_handler))
-        .layer(CorsLayer::permissive())
+        .route_layer(middleware::from_fn_with_state(auth_cfg.clone(), require_auth));
+
+    let mut app = Router::new()
+        .route("/api/auth", post(auth_login_handler).with_state(auth_cfg.clone()))
+        .merge(api_routes)
         .with_state(state);
+
+    if !cli.allow_origins.is_empty() {
+        let origins: Vec<HeaderValue> = cli
+            .allow_origins
+            .iter()
+            .filter_map(|o| HeaderValue::from_str(o).ok())
+            .collect();
+        tracing::info!("CORS allowlist enabled for {} origin(s)", origins.len());
+        let cors = CorsLayer::new()
+            .allow_origin(AllowOrigin::list(origins))
+            .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+            .allow_headers([
+                header::CONTENT_TYPE,
+                header::AUTHORIZATION,
+                HeaderName::from_static("x-photodeck-token"),
+            ])
+            .allow_credentials(true);
+        app = app.layer(cors);
+    }
 
     if let Some(ui_dir) = cli.ui_dir.filter(|p| p.is_dir()) {
         tracing::info!("serving browser-tab UI from disk: {}", ui_dir.display());
@@ -191,8 +247,12 @@ async fn main() {
         .parse()
         .expect("invalid bind address");
     tracing::info!("photodeck-headless listening on http://{addr}");
-    tracing::info!("  RPC WebSocket : ws://{addr}/ws");
     tracing::info!("  RPC HTTP POST : http://{addr}/api/rpc");
+    tracing::info!("  Events (SSE)  : http://{addr}/api/events");
+    tracing::info!(
+        "  Auth token    : {}",
+        if auth_cfg.token.is_some() { "ENABLED" } else { "disabled (rely on localhost or HTTPS proxy auth)" }
+    );
     tracing::info!("  SQLite Index  : {}", db_path.display());
     tracing::info!("  Thumb Cache   : {}", cache_dir.display());
 
@@ -200,6 +260,90 @@ async fn main() {
         .await
         .expect("failed to bind TCP listener");
     axum::serve(listener, app).await.expect("server error");
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_cookie<'a>(cookie_header: &'a str, name: &str) -> Option<&'a str> {
+    for part in cookie_header.split(';') {
+        if let Some((k, v)) = part.trim().split_once('=') {
+            if k.trim() == name {
+                return Some(v.trim());
+            }
+        }
+    }
+    None
+}
+
+async fn require_auth(
+    State(cfg): State<AuthConfig>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let Some(expected) = cfg.token.as_ref() else {
+        return next.run(req).await;
+    };
+
+    let expected_bytes = expected.as_bytes();
+    let authorized = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(|tok| constant_time_eq(tok.trim().as_bytes(), expected_bytes))
+        .unwrap_or(false)
+        || req
+            .headers()
+            .get("x-photodeck-token")
+            .and_then(|v| v.to_str().ok())
+            .map(|tok| constant_time_eq(tok.trim().as_bytes(), expected_bytes))
+            .unwrap_or(false)
+        || req
+            .headers()
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|c| extract_cookie(c, SESSION_COOKIE_NAME))
+            .map(|tok| constant_time_eq(tok.as_bytes(), expected_bytes))
+            .unwrap_or(false);
+
+    if authorized {
+        next.run(req).await
+    } else {
+        (StatusCode::UNAUTHORIZED, "unauthorized: missing or invalid token").into_response()
+    }
+}
+
+/// Exchange bearer token for an HttpOnly SameSite=Strict session cookie so `<img>`, `<video>`,
+/// and `EventSource` authenticate cleanly without ever placing secrets in URL query strings.
+async fn auth_login_handler(
+    State(cfg): State<AuthConfig>,
+    Json(body): Json<AuthBody>,
+) -> Response {
+    let Some(expected) = cfg.token.as_ref() else {
+        return (StatusCode::OK, Json(serde_json::json!({ "ok": true, "auth_required": false }))).into_response();
+    };
+    if !constant_time_eq(body.token.trim().as_bytes(), expected.as_bytes()) {
+        return (StatusCode::UNAUTHORIZED, "invalid token").into_response();
+    }
+    let cookie = format!(
+        "{SESSION_COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/",
+        expected
+    );
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(serde_json::json!({ "ok": true, "auth_required": true })),
+    )
+        .into_response()
 }
 
 async fn serve_static(content_type: &'static str, body: &'static str) -> impl IntoResponse {
@@ -214,64 +358,47 @@ async fn http_rpc_handler(
     Json(resp)
 }
 
-async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
-}
-
-async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
-    let (mut sender, mut receiver) = socket.split();
-    let mut events_rx = state.events.subscribe();
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<String>(128);
-
-    let writer = tokio::spawn(async move {
+/// Server-Sent Events stream (`GET /api/events`) pushing `Library.changed`, `Photo.updated`,
+/// and `Library.health` over standard HTTP/1.1 & HTTP/2 (proxy-friendly, zero WS framing).
+async fn sse_handler(State(state): State<Arc<AppState>>) -> Response {
+    let rx = state.events.subscribe();
+    let initial = stream::once(async {
+        Ok::<Event, Infallible>(Event::default().event("connected").data("{\"ok\":true}"))
+    });
+    let updates = stream::unfold(rx, |mut rx| async move {
         loop {
-            tokio::select! {
-                Some(msg) = out_rx.recv() => {
-                    if sender.send(Message::Text(msg.into())).await.is_err() {
-                        break;
-                    }
+            match rx.recv().await {
+                Ok(ev) => {
+                    let data = serde_json::to_string(&ev.params).unwrap_or_else(|_| "{}".to_string());
+                    let sse_ev = Event::default().event(ev.event).data(data);
+                    return Some((Ok::<Event, Infallible>(sse_ev), rx));
                 }
-                Ok(ev) = events_rx.recv() => {
-                    if let Ok(txt) = serde_json::to_string(&ev) {
-                        if sender.send(Message::Text(txt.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                }
-                else => break,
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
             }
         }
     });
 
-    while let Some(Ok(msg)) = receiver.next().await {
-        if let Message::Text(text) = msg {
-            let parsed: Result<RpcRequest, _> = serde_json::from_str(&text);
-            match parsed {
-                Ok(req) => {
-                    let st = state.clone();
-                    let tx = out_tx.clone();
-                    tokio::spawn(async move {
-                        let resp = dispatch_rpc(st, req).await;
-                        if let Ok(json) = serde_json::to_string(&resp) {
-                            let _ = tx.send(json).await;
-                        }
-                    });
-                }
-                Err(e) => {
-                    let err_resp =
-                        photodeck_proto::RpcResponse::err(0, -32700, format!("parse error: {e}"));
-                    if let Ok(json) = serde_json::to_string(&err_resp) {
-                        let _ = out_tx.send(json).await;
-                    }
-                }
-            }
-        }
-    }
+    let stream: std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>> =
+        Box::pin(futures_util::stream::StreamExt::chain(initial, updates));
 
-    writer.abort();
+    let sse = Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(20))
+            .text("keep-alive"),
+    );
+
+    let mut resp = sse.into_response();
+    // Prevent Nginx / reverse proxies from buffering SSE frames
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-transform"),
+    );
+    resp
 }
 
 /// Stream original media files with full HTTP Range (206 Partial Content) support for `<video>`.

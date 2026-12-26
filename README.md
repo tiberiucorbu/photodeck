@@ -1,10 +1,10 @@
 # PhotoDeck
 
-A fast, local-first, **headless photo library & non-destructive editing engine** written in Rust, with a JSON-RPC/WebSocket API and a zero-build browser-tab UI.
+A fast, local-first, **headless photo library & non-destructive editing engine** written in Rust, with an HTTP JSON-RPC + Server-Sent Events (SSE) API and a no-build Lit 2.8 browser-tab UI.
 
 ## Highlights
 - **Blazing-fast native scanning & watching**: Scans 1,000+ photos in ~12 ms using parallel directory traversal (`jwalk`) and live OS file watching (`notify`) — avoiding slow browser File System Access (FSA) recursive scans.
-- **Headless core, pluggable UI**: One Rust daemon exposes a WebSocket/HTTP JSON-RPC API and cached JPEG media endpoints. Open it in any browser tab (`http://127.0.0.1:4390`) or attach a native desktop frontend.
+- **Headless core, pluggable UI (proxy-friendly HTTP + SSE)**: One Rust daemon exposes standard `POST /api/rpc`, `GET /api/events` (SSE), and cached JPEG/video endpoints — works seamlessly behind Caddy, Nginx, or Tailscale HTTPS proxies with optional `--token` / `HttpOnly` cookie auth.
 - **Non-destructive editing**: Rotate, Crop (with aspect ratios), Straighten, Auto Contrast/Color, Feeling Lucky, Fill Light / Highlights / Shadows / Color Temperature, B&W, Sepia, Warmify, Saturation, Sharpen, Vignette, Invert, Undo/Redo/Revert, and Before/After compare (`Space`). All edits, stars, and captions are stored in per-folder `.photodeck.ini` sidecars — original image files are never altered.
 - **Instant interactive previews**: In-memory 1600px decoded-base LRU cache + SIMD Lanczos-3/Bilinear resizing (`fast_image_resize`) + disk thumbnail cache (~1 ms cached thumbs, ~35 ms edit updates, ~3 ms live RGB histograms).
 - **WASM-ready core**: `photodeck-core` and `photodeck-proto` contain zero OS/filesystem dependencies.

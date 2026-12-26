@@ -29,7 +29,7 @@ PhotoDeck shares one pure-Rust core (`photodeck-core`) across **three first-clas
           │ • Parallel scan (jwalk)  │   │ • Thumb / EXIF / INI    │
           │ • Live watcher (notify)  │   │ • FSA / drag-drop web   │
           │ • Tunable RAM LRU + disk │   └─────────────────────────┘
-          │ • HTTP + WS JSON-RPC API │
+          │ • HTTP POST RPC + SSE    │
           └────────────┬─────────────┘
                        │ JSON-RPC commands/events + HTTP JPEGs
            ┌───────────┴───────────┐
@@ -58,12 +58,12 @@ crates/
 │       └── sidecar.rs           # Lossless .photodeck.ini parser/serializer & compact crop64 / vtrim encoder
 ├── photodeck-headless/          # Native single-file daemon binary (embeds ui/web/)
 │   └── src/
-│       ├── main.rs              # CLI (clap), Axum HTTP/WS server, Range video streaming, embedded UI
+│       ├── main.rs              # CLI (clap), Axum HTTP/SSE server, token/CORS auth, Range video, embedded UI
 │       ├── db.rs                # Bundled SQLite (WAL) persistent metadata & content-hash index
 │       ├── library.rs           # In-memory index, jwalk scanner, batch edit, 2-stage BLAKE3 duplicate finder
 │       ├── cache.rs             # Disk thumb cache, RAM decoded-base LRU, prewarm worker, parallel export & safe baked save
 │       ├── video.rs             # Optional ffmpeg video thumbnailing & frame snapshot (clean fallback if absent)
-│       ├── rpc.rs               # JSON-RPC dispatcher for POST /api/rpc and WS /ws
+│       ├── rpc.rs               # JSON-RPC dispatcher for POST /api/rpc
 │       └── watcher.rs           # Debounced OS folder watcher (notify) pushing Library.changed events
 └── photodeck-wasm/              # wasm-bindgen bindings over photodeck-core for Mode 1 (Full Web)
     └── src/lib.rs               # WasmPhoto, render_thumb_jpeg, read_exif_json, sidecar helpers
@@ -71,7 +71,7 @@ ui/
 └── web/                         # No-build Lit 2.8 ES modules (.mjs + import map), embedded in daemon & deployable statically
     ├── index.html               # Import map + <tc-photodeck>
     ├── photodeck.mjs            # Modern dark-studio LitElement UI (<tc-photodeck>)
-    ├── transport.mjs            # Dual backend: DaemonBackend (WS/HTTP) + WebLocalBackend (FSA / drag-drop)
+    ├── transport.mjs            # Dual backend: DaemonBackend (HTTP POST + SSE) + WebLocalBackend (FSA / drag-drop)
     ├── web-engine.mjs           # Auto-loads ./pkg/photodeck_wasm.js when present, Canvas 2D fallback otherwise
     └── vendor/                  # Minimal Lit 2.8 ESM runtime (32 KB) for offline single-binary mode
 docs/
@@ -83,7 +83,7 @@ docs/
 2. **Use ID handles (`PhotoId`, `FolderId`) and `Arc<RgbaImage>`**, never lifetime-coupled reference graphs across structs.
 3. **No `unsafe` in application code.** Delegate SIMD hot loops to vetted crates (`fast_image_resize`, `image`/`zune-jpeg`, `blake3`).
 4. **Original photo files are never modified in-place.** All edits, stars, and captions are stored non-destructively in per-folder `.photodeck.ini` files via atomic write-temp + rename, preserving any unknown sections/keys.
-5. **UI must remain stateless over the API.** `ui/web/` (and any future native UI) communicates strictly via `/ws`, `/api/rpc`, and `/api/*` media routes.
+5. **UI must remain stateless over the API.** `ui/web/` (and any future native UI) communicates strictly via `POST /api/rpc`, `GET /api/events` (SSE), and `/api/*` media routes.
 6. **Per-file fault isolation & mass-failure detection.** A corrupted, truncated, or unreadable file MUST NEVER break a folder scan, thumbnail grid, pre-warmer, duplicate scan, or batch export:
    - Decoders are wrapped in `std::panic::catch_unwind`; unreadable thumbnails return a clean `"CANNOT READ"` placeholder without aborting anything.
    - Isolated bad files are quietly ignored (`"Cannot read"`).
@@ -93,9 +93,14 @@ docs/
 
 ## 3. Headless RPC Protocol & HTTP Endpoints
 
-### Transport
-- **WebSocket**: `GET /ws` — bidirectional JSON-RPC (`RpcRequest` → `RpcResponse`) plus server-pushed events (`RpcEvent`).
-- **HTTP JSON-RPC**: `POST /api/rpc` — stateless request/response for CLI tools, scripts, and tests.
+### Transport & Security
+- **RPC Commands**: `POST /api/rpc` — standard JSON-RPC over HTTP/1.1, HTTP/2, or HTTP/3 (triggers strict browser CORS preflight).
+- **Live Server Events**: `GET /api/events` — standard **Server-Sent Events (`EventSource`)** pushing `Library.changed`, `Photo.updated`, and `Library.health` with `X-Accel-Buffering: no`, `Cache-Control: no-cache`, and 20s keep-alive heartbeats. Zero WebSocket dependencies or custom upgrade framing.
+- **Auth & HTTPS Reverse Proxy**:
+  - Default bind is `127.0.0.1` with strict **same-origin only** CORS.
+  - Use `--allow-origin <ORIGIN>` to allowlist specific cross-origin frontends (e.g. `https://tiberiucorbu.github.io`).
+  - Optional `--token <SECRET>` (or `PHOTODECK_TOKEN` env var) protects all `/api/*` routes via `Authorization: Bearer <token>`, `X-PhotoDeck-Token`, or an `HttpOnly; SameSite=Strict` session cookie obtained from `POST /api/auth` (so tokens never appear in URLs or proxy logs).
+  - Recommended LAN/remote setup: keep `photodeck-headless` bound to `127.0.0.1:4390` behind **Caddy**, **Nginx**, or **Tailscale Serve** for TLS 1.3 + HTTP/2 multiplexing + proxy auth.
 
 ### Implemented RPC Methods (Milestones 1 & 2)
 
@@ -178,12 +183,40 @@ cargo build --release --bin photodeck-headless
 ```
 
 CLI options:
-- `--bind <IP>` (default `127.0.0.1`; use `0.0.0.0` on a LAN media server)
+- `--bind <IP>` (default `127.0.0.1`; keep on localhost behind an HTTPS reverse proxy)
 - `--port <PORT>` (default `4390`)
 - `--cache-dir <DIR>` (default `$XDG_CACHE_HOME/photodeck/thumbs`)
+- `--db-path <FILE>` (default `$XDG_CACHE_HOME/photodeck/index.db`)
 - `--ui-dir <DIR>` (optional dev override; defaults to embedded single-binary UI)
 - `--max-ram-bases <N>` (default `12`; use `2–4` on low-RAM devices)
 - `--preview-px <PX>` (default `1600`; use `1280` on low-RAM devices)
+- `--no-prewarm` (disable background thumbnail pre-warming)
+- `--token <SECRET>` / `PHOTODECK_TOKEN` (optional Bearer/HttpOnly-cookie auth for all `/api/*` routes)
+- `--allow-origin <URL>` (repeatable CORS allowlist; strict same-origin if omitted)
+
+### HTTPS Reverse Proxy Examples
+
+**Caddy** (automatic TLS + HTTP/2 + zero-config SSE):
+```caddyfile
+photos.home.arpa {
+    reverse_proxy 127.0.0.1:4390
+}
+```
+
+**Nginx**:
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:4390;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_buffering off; # SSE X-Accel-Buffering: no is also sent by photodeck-headless
+}
+```
+
+**Tailscale Serve** (zero-config private HTTPS over WireGuard):
+```bash
+tailscale serve --bg http://127.0.0.1:4390
+```
 
 ---
 
