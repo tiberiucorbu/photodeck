@@ -49,9 +49,17 @@ echo "Building PhotoDeck ($PROFILE)..."
 cargo "${CARGO_ARGS[@]}"
 
 OUT_DIR="$ROOT_DIR/target/$PROFILE"
-install -m 755 "$OUT_DIR/photodeck-desktop" "$BIN_DIR/photodeck-desktop"
+atomic_install() {
+  local src="$1"
+  local dst="$2"
+  local tmp="${dst}.tmp.$$"
+  install -m 755 "$src" "$tmp"
+  mv -f "$tmp" "$dst"
+}
+
+atomic_install "$OUT_DIR/photodeck-desktop" "$BIN_DIR/photodeck-desktop"
 if [[ "$BUILD_HEADLESS" == "true" && -x "$OUT_DIR/photodeck-headless" ]]; then
-  install -m 755 "$OUT_DIR/photodeck-headless" "$BIN_DIR/photodeck-headless"
+  atomic_install "$OUT_DIR/photodeck-headless" "$BIN_DIR/photodeck-headless"
 fi
 
 install -m 644 "$ROOT_DIR/packaging/linux/photodeck.svg" "$ICON_DIR/photodeck.svg"
