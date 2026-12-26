@@ -146,6 +146,7 @@ pub struct PhotoDeckApp {
     export_modal: ExportModalState,
     connect_modal: ConnectModalState,
     toast: Option<(String, Instant)>,
+    pending_open_photo: Option<PathBuf>,
 }
 
 impl PhotoDeckApp {
@@ -154,6 +155,7 @@ impl PhotoDeckApp {
         local_cfg: LocalConfig,
         remote_url: Option<String>,
         remote_token: String,
+        initial_photo: Option<PathBuf>,
     ) -> Result<Self, String> {
         apply_studio_visuals(&cc.egui_ctx);
 
@@ -246,9 +248,11 @@ impl PhotoDeckApp {
                 token: remote_token,
             },
             toast: None,
+            pending_open_photo: initial_photo,
         };
 
         app.refresh_all();
+        app.try_open_pending_photo(&cc.egui_ctx);
         Ok(app)
     }
 
@@ -635,7 +639,10 @@ impl PhotoDeckApp {
     fn poll_events(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.event_rx.try_recv() {
             match ev {
-                BackendEvent::LibraryChanged => self.refresh_all(),
+                BackendEvent::LibraryChanged => {
+                    self.refresh_all();
+                    self.try_open_pending_photo(ctx);
+                }
                 BackendEvent::PhotoUpdated(summary) => self.on_photo_updated(summary, true, ctx),
                 BackendEvent::Health(report) => {
                     if report.possible_bug {
@@ -646,11 +653,31 @@ impl PhotoDeckApp {
                 BackendEvent::Connection(ok) => {
                     if ok {
                         self.refresh_all();
+                        self.try_open_pending_photo(ctx);
                     } else {
                         self.status_text = "Reconnecting…".into();
                     }
                 }
             }
+        }
+    }
+
+    fn try_open_pending_photo(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.pending_open_photo.clone() else {
+            return;
+        };
+        let target_str = target.to_string_lossy();
+        let target_id = photodeck_headless::library::Library::stable_id(&target);
+        if let Some(found) = self
+            .photos
+            .iter()
+            .find(|p| p.id == target_id || p.path == target_str.as_ref())
+            .cloned()
+        {
+            self.pending_open_photo = None;
+            self.active_folder_id = Some(found.folder_id.clone());
+            self.refresh_photos();
+            self.open_editor(&found.id, CompareMode::None, None, ctx);
         }
     }
 

@@ -80,6 +80,7 @@ impl DesktopBackend {
         let health = Arc::new(HealthTracker::new());
         let (events, _) = broadcast::channel::<RpcEvent>(256);
 
+        let _rt_guard = rt.enter();
         let watcher = Arc::new(WatcherHandle::start(library.clone(), events.clone()));
 
         for r in &cfg.roots {

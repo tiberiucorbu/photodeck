@@ -44,8 +44,39 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     no_prewarm: bool,
 
-    /// Local photo folder(s) to open immediately on startup
-    roots: Vec<PathBuf>,
+    /// Local photo folder(s) or image/video file(s) to open immediately on startup
+    roots: Vec<String>,
+}
+
+fn decode_cli_path(raw: &str) -> PathBuf {
+    let s = if let Some(rest) = raw.strip_prefix("file://") {
+        // Strip optional localhost prefix (file://localhost/...)
+        let path_part = rest.strip_prefix("localhost").unwrap_or(rest);
+        percent_decode(path_part)
+    } else {
+        raw.to_string()
+    };
+    PathBuf::from(s)
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn default_cache_base() -> PathBuf {
@@ -128,7 +159,28 @@ fn main() -> eframe::Result<()> {
         .or_else(|| std::env::var("PHOTODECK_TOKEN").ok())
         .unwrap_or_default();
 
-    let mut roots = cli.roots;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut initial_photo: Option<PathBuf> = None;
+
+    for raw in &cli.roots {
+        let p = decode_cli_path(raw);
+        if p.is_file() {
+            if initial_photo.is_none() {
+                initial_photo = Some(std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone()));
+            }
+            if let Some(parent) = p.parent() {
+                let parent_buf = parent.to_path_buf();
+                if !roots.contains(&parent_buf) {
+                    roots.push(parent_buf);
+                }
+            }
+        } else if p.is_dir() {
+            if !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+    }
+
     if roots.is_empty() && cli.connect.is_none() {
         // Auto-detect ~/Pictures on first launch if it exists
         if let Ok(home) = std::env::var("HOME") {
@@ -162,7 +214,7 @@ fn main() -> eframe::Result<()> {
         "PhotoDeck",
         options,
         Box::new(move |cc| {
-            let app = PhotoDeckApp::new(cc, local_cfg, connect_url, token)
+            let app = PhotoDeckApp::new(cc, local_cfg, connect_url, token, initial_photo)
                 .map_err(|e| Box::<dyn std::error::Error + Send + Sync>::from(e))?;
             Ok(Box::new(app))
         }),

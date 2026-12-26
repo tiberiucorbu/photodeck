@@ -63,7 +63,9 @@ if [[ "$BUILD_HEADLESS" == "true" && -x "$OUT_DIR/photodeck-headless" ]]; then
 fi
 
 install -m 644 "$ROOT_DIR/packaging/linux/photodeck.svg" "$ICON_DIR/photodeck.svg"
-install -m 644 "$ROOT_DIR/packaging/linux/photodeck.desktop" "$APP_DIR/photodeck.desktop"
+sed "s|^Exec=.*|Exec=${BIN_DIR}/photodeck-desktop %U|" \
+  "$ROOT_DIR/packaging/linux/photodeck.desktop" > "$APP_DIR/photodeck.desktop"
+chmod 644 "$APP_DIR/photodeck.desktop"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$APP_DIR" 2>/dev/null || true
