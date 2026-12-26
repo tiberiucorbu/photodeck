@@ -2,13 +2,19 @@ mod app;
 mod backend;
 mod textures;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
 use clap::Parser;
 use eframe::egui;
+use photodeck_core::classify_media_ext;
+use photodeck_core::pipeline::{apply_edit_stack, decode_any_from_bytes};
+use photodeck_core::sidecar::FolderSidecar;
+use photodeck_proto::MediaKind;
 
 use crate::app::PhotoDeckApp;
 use crate::backend::LocalConfig;
+use crate::textures::rgba_to_color_image;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -44,8 +50,59 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     no_prewarm: bool,
 
+    /// Always open the full PhotoDeck Studio window (even when given a single image file)
+    #[arg(long, default_value_t = false)]
+    studio: bool,
+
     /// Local photo folder(s) or image/video file(s) to open immediately on startup
     roots: Vec<String>,
+}
+
+/// Immediately decode a single clicked photo (with its saved `.photodeck.ini` edits) on a
+/// dedicated thread before the GL window finishes initializing so Frame 1 shows the photo.
+fn spawn_instant_quick_decode(
+    path: PathBuf,
+    preview_px: u32,
+) -> mpsc::Receiver<Result<egui::ColorImage, String>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("photodeck-quick-load".into())
+        .spawn(move || {
+            let res = decode_single_photo_fast(&path, preview_px);
+            let _ = tx.send(res);
+        })
+        .ok();
+    rx
+}
+
+fn decode_single_photo_fast(path: &Path, preview_px: u32) -> Result<egui::ColorImage, String> {
+    let kind = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .and_then(classify_media_ext)
+        .unwrap_or(MediaKind::Photo);
+    if kind == MediaKind::Video {
+        return Err("Video file — click Edit in Studio or Play in System Player".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("cannot read file: {e}"))?;
+    let (base, _, _) =
+        decode_any_from_bytes(&bytes, kind == MediaKind::Raw, Some(preview_px))?;
+
+    // Apply any existing non-destructive edits from sibling .photodeck.ini
+    let mut ops = Vec::new();
+    if let (Some(parent), Some(fname)) = (path.parent(), path.file_name().and_then(|s| s.to_str())) {
+        let ini_path = parent.join(".photodeck.ini");
+        if let Ok(ini_text) = std::fs::read_to_string(&ini_path) {
+            let sidecar = FolderSidecar::parse(&ini_text);
+            ops = sidecar.get_photo(fname).edits.ops;
+        }
+    }
+    let final_img = if ops.is_empty() {
+        base
+    } else {
+        apply_edit_stack(base, &ops)
+    };
+    Ok(rgba_to_color_image(final_img))
 }
 
 fn decode_cli_path(raw: &str) -> PathBuf {
@@ -191,21 +248,42 @@ fn main() -> eframe::Result<()> {
         }
     }
 
+    let quick_mode = initial_photo.is_some() && !cli.studio;
+    let quick_preload_rx = if quick_mode {
+        initial_photo
+            .clone()
+            .map(|p| spawn_instant_quick_decode(p, cli.preview_px))
+    } else {
+        None
+    };
+
     let local_cfg = LocalConfig {
         roots,
         cache_dir,
         db_path,
         max_ram_bases: cli.max_ram_bases,
         preview_px: cli.preview_px,
-        prewarm: !cli.no_prewarm,
+        prewarm: !cli.no_prewarm && !quick_mode,
     };
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+    let viewport = if quick_mode {
+        egui::ViewportBuilder::default()
+            .with_title("PhotoDeck Viewer")
+            .with_transparent(true)
+            .with_decorations(false)
+            .with_maximized(true)
+            .with_min_inner_size([640.0, 440.0])
+            .with_icon(generate_app_icon())
+    } else {
+        egui::ViewportBuilder::default()
             .with_title("PhotoDeck")
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([720.0, 520.0])
-            .with_icon(generate_app_icon()),
+            .with_icon(generate_app_icon())
+    };
+
+    let options = eframe::NativeOptions {
+        viewport,
         ..Default::default()
     };
 
@@ -214,8 +292,16 @@ fn main() -> eframe::Result<()> {
         "PhotoDeck",
         options,
         Box::new(move |cc| {
-            let app = PhotoDeckApp::new(cc, local_cfg, connect_url, token, initial_photo)
-                .map_err(|e| Box::<dyn std::error::Error + Send + Sync>::from(e))?;
+            let app = PhotoDeckApp::new(
+                cc,
+                local_cfg,
+                connect_url,
+                token,
+                initial_photo,
+                quick_mode,
+                quick_preload_rx,
+            )
+            .map_err(|e| Box::<dyn std::error::Error + Send + Sync>::from(e))?;
             Ok(Box::new(app))
         }),
     )

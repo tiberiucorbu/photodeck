@@ -31,6 +31,7 @@ const DANGER: Color32 = Color32::from_rgb(255, 84, 112);
 enum ViewMode {
     Library,
     Editor,
+    QuickView,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +148,12 @@ pub struct PhotoDeckApp {
     connect_modal: ConnectModalState,
     toast: Option<(String, Instant)>,
     pending_open_photo: Option<PathBuf>,
+
+    // Frameless tinted Quick Viewer state
+    quick_preload_rx: Option<mpsc::Receiver<Result<egui::ColorImage, String>>>,
+    quick_filename: String,
+    quick_zoom: f32,
+    quick_pan: Vec2,
 }
 
 impl PhotoDeckApp {
@@ -156,6 +163,8 @@ impl PhotoDeckApp {
         remote_url: Option<String>,
         remote_token: String,
         initial_photo: Option<PathBuf>,
+        quick_mode: bool,
+        quick_preload_rx: Option<mpsc::Receiver<Result<egui::ColorImage, String>>>,
     ) -> Result<Self, String> {
         apply_studio_visuals(&cc.egui_ctx);
 
@@ -174,12 +183,23 @@ impl PhotoDeckApp {
             DesktopBackend::new_local(cfg_clone, event_tx.clone(), cc.egui_ctx.clone())?
         };
 
+        let quick_filename = initial_photo
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+
         let mut app = Self {
             backend,
             local_cfg,
             event_rx,
             event_tx,
-            mode: ViewMode::Library,
+            mode: if quick_mode {
+                ViewMode::QuickView
+            } else {
+                ViewMode::Library
+            },
             sidebar_open: true,
             status_text: "Ready".into(),
             roots: Vec::new(),
@@ -249,6 +269,10 @@ impl PhotoDeckApp {
             },
             toast: None,
             pending_open_photo: initial_photo,
+            quick_preload_rx,
+            quick_filename,
+            quick_zoom: 1.0,
+            quick_pan: Vec2::ZERO,
         };
 
         app.refresh_all();
@@ -508,6 +532,80 @@ impl PhotoDeckApp {
         None
     }
 
+    fn enter_studio_from_quick(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title("PhotoDeck".into()));
+        self.quick_zoom = 1.0;
+        self.quick_pan = Vec2::ZERO;
+        if let Some(cur) = self.current_photo.clone() {
+            self.mode = ViewMode::Editor;
+            self.open_editor(&cur.id, CompareMode::None, None, ctx);
+        } else {
+            self.mode = ViewMode::Library;
+            self.refresh_all();
+        }
+    }
+
+    fn open_quick_photo(&mut self, photo_id: &str, ctx: &egui::Context) {
+        self.selected_id = Some(photo_id.to_string());
+        self.quick_zoom = 1.0;
+        self.quick_pan = Vec2::ZERO;
+        self.space_holding_orig = false;
+        self.compare_mode = CompareMode::None;
+
+        if let Ok(details) = self.backend.rpc_call::<_, PhotoDetails>(
+            "Metadata.getDetails",
+            &PhotoIdParams {
+                photo_id: photo_id.to_string(),
+            },
+        ) {
+            self.quick_filename = details.summary.filename.clone();
+            self.caption_buf = details.summary.caption.clone();
+            self.photo_by_id
+                .insert(details.summary.id.clone(), details.summary.clone());
+            self.current_photo = Some(details.summary.clone());
+            self.current_exif = details.exif;
+            self.current_ops = details.edits.ops;
+            self.editor_media
+                .request_single(details.summary, false, true, &self.backend, ctx);
+        }
+    }
+
+    fn poll_quick_preload(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.quick_preload_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(img)) => {
+                // Only apply if user hasn't already navigated to another photo
+                if self.editor_media.main_tex.is_none() {
+                    let tex = ctx.load_texture(
+                        "quick-instant-0",
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.editor_media.main_tex = Some(tex);
+                    self.editor_media.loading = false;
+                    self.editor_media.error = None;
+                }
+                self.quick_preload_rx = None;
+            }
+            Ok(Err(e)) => {
+                if self.editor_media.main_tex.is_none() {
+                    self.editor_media.error = Some(e);
+                    self.editor_media.loading = false;
+                }
+                self.quick_preload_rx = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint();
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.quick_preload_rx = None;
+            }
+        }
+    }
+
     fn navigate(&mut self, delta: isize, ctx: &egui::Context) {
         let Some(cur) = &self.current_photo else {
             return;
@@ -519,12 +617,16 @@ impl PhotoDeckApp {
             let len = self.photos.len() as isize;
             let next_idx = ((idx as isize + delta).rem_euclid(len)) as usize;
             let next_id = self.photos[next_idx].id.clone();
-            let cmp = if self.compare_mode == CompareMode::AB {
-                CompareMode::AB
+            if self.mode == ViewMode::QuickView {
+                self.open_quick_photo(&next_id, ctx);
             } else {
-                CompareMode::None
-            };
-            self.open_editor(&next_id, cmp, self.compare_partner_id.clone(), ctx);
+                let cmp = if self.compare_mode == CompareMode::AB {
+                    CompareMode::AB
+                } else {
+                    CompareMode::None
+                };
+                self.open_editor(&next_id, cmp, self.compare_partner_id.clone(), ctx);
+            }
         }
     }
 
@@ -677,7 +779,33 @@ impl PhotoDeckApp {
             self.pending_open_photo = None;
             self.active_folder_id = Some(found.folder_id.clone());
             self.refresh_photos();
-            self.open_editor(&found.id, CompareMode::None, None, ctx);
+            if self.mode == ViewMode::QuickView {
+                // Hydrate metadata/details without wiping the already-painted instant Frame-1 texture!
+                self.selected_id = Some(found.id.clone());
+                self.quick_filename = found.filename.clone();
+                if let Ok(details) = self.backend.rpc_call::<_, PhotoDetails>(
+                    "Metadata.getDetails",
+                    &PhotoIdParams {
+                        photo_id: found.id.clone(),
+                    },
+                ) {
+                    self.caption_buf = details.summary.caption.clone();
+                    self.current_photo = Some(details.summary.clone());
+                    self.current_exif = details.exif;
+                    self.current_ops = details.edits.ops;
+                    if self.editor_media.main_tex.is_none() && self.quick_preload_rx.is_none() {
+                        self.editor_media.request_single(
+                            details.summary,
+                            false,
+                            false,
+                            &self.backend,
+                            ctx,
+                        );
+                    }
+                }
+            } else {
+                self.open_editor(&found.id, CompareMode::None, None, ctx);
+            }
         }
     }
 
@@ -709,6 +837,47 @@ impl PhotoDeckApp {
         }
 
         match self.mode {
+            ViewMode::QuickView => {
+                let (e_key, plus_key, minus_key, zero_key) = ctx.input(|i| {
+                    (
+                        i.key_pressed(Key::E) && !i.modifiers.ctrl && !i.modifiers.command,
+                        i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals),
+                        i.key_pressed(Key::Minus),
+                        i.key_pressed(Key::Num0),
+                    )
+                });
+                if esc {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+                if e_key || enter {
+                    self.enter_studio_from_quick(ctx);
+                    return;
+                }
+                if left {
+                    self.navigate(-1, ctx);
+                } else if right {
+                    self.navigate(1, ctx);
+                }
+                if s_key {
+                    self.toggle_star(ctx);
+                }
+                if plus_key {
+                    self.quick_zoom = (self.quick_zoom * 1.25).clamp(0.4, 8.0);
+                } else if minus_key {
+                    self.quick_zoom = (self.quick_zoom / 1.25).clamp(0.4, 8.0);
+                    if self.quick_zoom <= 1.0 {
+                        self.quick_pan = Vec2::ZERO;
+                    }
+                } else if zero_key {
+                    self.quick_zoom = 1.0;
+                    self.quick_pan = Vec2::ZERO;
+                }
+                if space_down != self.space_holding_orig {
+                    self.space_holding_orig = space_down;
+                    self.refresh_editor_media(false, ctx);
+                }
+            }
             ViewMode::Library => {
                 if enter {
                     if let Some(id) = self.selected_id.clone() {
@@ -2656,6 +2825,263 @@ impl PhotoDeckApp {
         }
     }
 
+    fn draw_quick_view(&mut self, ctx: &egui::Context) {
+        let mut close_requested = false;
+        let mut open_studio_requested = false;
+        let mut nav_delta: isize = 0;
+
+        let cur_photo = self.current_photo.clone();
+        let filename = cur_photo
+            .as_ref()
+            .map(|p| p.filename.clone())
+            .unwrap_or_else(|| self.quick_filename.clone());
+        let idx_str = cur_photo
+            .as_ref()
+            .and_then(|p| self.photos.iter().position(|x| x.id == p.id))
+            .map(|i| format!("{} / {}", i + 1, self.photos.len()))
+            .unwrap_or_else(|| "1 / 1".into());
+        let is_starred = cur_photo.as_ref().is_some_and(|p| p.starred);
+
+        // Full-viewport dark tinted translucent backdrop
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(8, 10, 14, 214))
+                    .inner_margin(Margin::same(0)),
+            )
+            .show(ctx, |ui| {
+                let full_rect = ui.max_rect();
+                // Reserve bottom strip for floating pill so backdrop clicks there don't dismiss
+                let hud_safe_bottom = 84.0;
+                let view_rect = Rect::from_min_max(
+                    full_rect.min + Vec2::new(48.0, 28.0),
+                    Pos2::new(full_rect.right() - 48.0, (full_rect.bottom() - hud_safe_bottom).max(120.0)),
+                );
+
+                // Smooth mouse-wheel zoom
+                let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+                if scroll_y.abs() > 0.1 {
+                    let factor = if scroll_y > 0.0 { 1.12 } else { 1.0 / 1.12 };
+                    self.quick_zoom = (self.quick_zoom * factor).clamp(0.4, 8.0);
+                    if self.quick_zoom <= 1.0 {
+                        self.quick_pan = Vec2::ZERO;
+                    }
+                }
+
+                let mut img_rect_drawn: Option<Rect> = None;
+
+                if let Some(err) = &self.editor_media.error {
+                    let painter = ui.painter_at(full_rect);
+                    painter.text(
+                        view_rect.center() - Vec2::new(0.0, 12.0),
+                        Align2::CENTER_CENTER,
+                        "Cannot display photo",
+                        egui::FontId::proportional(18.0),
+                        Color32::WHITE,
+                    );
+                    painter.text(
+                        view_rect.center() + Vec2::new(0.0, 14.0),
+                        Align2::CENTER_CENTER,
+                        err,
+                        egui::FontId::proportional(12.5),
+                        MUTED,
+                    );
+                } else if let Some(tex) = self.editor_media.main_tex.clone() {
+                    let base_rect = fit_rect(view_rect, tex.size_vec2());
+                    let scaled_sz = base_rect.size() * self.quick_zoom;
+                    let img_rect = Rect::from_center_size(
+                        view_rect.center() + self.quick_pan,
+                        scaled_sz,
+                    );
+                    img_rect_drawn = Some(img_rect);
+
+                    // Soft drop shadow behind floating photo
+                    let painter = ui.painter_at(full_rect);
+                    painter.rect_filled(
+                        img_rect.expand(4.0).translate(Vec2::new(0.0, 8.0)),
+                        CornerRadius::same(6),
+                        Color32::from_black_alpha(135),
+                    );
+                    painter.image(
+                        tex.id(),
+                        img_rect,
+                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                    painter.rect_stroke(
+                        img_rect,
+                        CornerRadius::same(2),
+                        Stroke::new(1.0_f32, Color32::from_white_alpha(28)),
+                        StrokeKind::Outside,
+                    );
+
+                    if self.space_holding_orig {
+                        draw_tag(
+                            &painter,
+                            Pos2::new(full_rect.center().x - 36.0, full_rect.top() + 18.0),
+                            "ORIGINAL",
+                        );
+                    }
+                } else {
+                    let painter = ui.painter_at(full_rect);
+                    painter.text(
+                        view_rect.center(),
+                        Align2::CENTER_CENTER,
+                        format!("Loading {filename}…"),
+                        egui::FontId::proportional(14.0),
+                        Color32::from_white_alpha(200),
+                    );
+                    ctx.request_repaint();
+                }
+
+                let left_zone = Rect::from_center_size(
+                    Pos2::new(full_rect.left() + 34.0, view_rect.center().y),
+                    Vec2::new(44.0, 64.0),
+                );
+                let right_zone = Rect::from_center_size(
+                    Pos2::new(full_rect.right() - 34.0, view_rect.center().y),
+                    Vec2::new(44.0, 64.0),
+                );
+
+                // Backdrop click-to-dismiss + photo drag-to-pan / double-click zoom
+                let stage_sense = ui.interact(
+                    Rect::from_min_max(full_rect.min, Pos2::new(full_rect.right(), full_rect.bottom() - hud_safe_bottom)),
+                    egui::Id::new("qv_backdrop"),
+                    Sense::click_and_drag(),
+                );
+
+                // Subtle edge navigation arrows when multiple photos exist in folder (above backdrop!)
+                let mut hit_nav = false;
+                if self.photos.len() > 1 {
+                    let l_resp = ui.interact(left_zone, egui::Id::new("qv_prev"), Sense::click());
+                    let r_resp = ui.interact(right_zone, egui::Id::new("qv_next"), Sense::click());
+                    let painter = ui.painter_at(full_rect);
+                    for (zone, resp, glyph, delta) in [
+                        (left_zone, l_resp, "‹", -1isize),
+                        (right_zone, r_resp, "›", 1isize),
+                    ] {
+                        let bg = if resp.hovered() {
+                            Color32::from_rgba_unmultiplied(20, 25, 35, 220)
+                        } else {
+                            Color32::from_rgba_unmultiplied(20, 25, 35, 110)
+                        };
+                        painter.rect_filled(zone, CornerRadius::same(12), bg);
+                        painter.text(
+                            zone.center(),
+                            Align2::CENTER_CENTER,
+                            glyph,
+                            egui::FontId::proportional(28.0),
+                            Color32::WHITE,
+                        );
+                        if resp.clicked() {
+                            nav_delta = delta;
+                            hit_nav = true;
+                        }
+                    }
+                }
+
+                if stage_sense.dragged() && self.quick_zoom > 1.01 {
+                    self.quick_pan += stage_sense.drag_delta();
+                } else if stage_sense.double_clicked() {
+                    if let Some(pos) = stage_sense.interact_pointer_pos() {
+                        if img_rect_drawn.is_some_and(|r| r.contains(pos)) {
+                            if self.quick_zoom > 1.1 {
+                                self.quick_zoom = 1.0;
+                                self.quick_pan = Vec2::ZERO;
+                            } else {
+                                self.quick_zoom = 2.0;
+                            }
+                        }
+                    }
+                } else if stage_sense.clicked() && !hit_nav {
+                    if let Some(pos) = stage_sense.interact_pointer_pos() {
+                        let on_photo = img_rect_drawn.is_some_and(|r| r.contains(pos));
+                        let on_nav = self.photos.len() > 1
+                            && (left_zone.contains(pos) || right_zone.contains(pos));
+                        if !on_photo && !on_nav {
+                            close_requested = true;
+                        }
+                    }
+                }
+            });
+
+        // Floating Translucent Glass Pill HUD at bottom
+        egui::Area::new(egui::Id::new("quick_view_hud"))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -20.0))
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(18, 23, 33, 232))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(38)))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::symmetric(12, 7))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui
+                                .add_enabled(self.photos.len() > 1, egui::Button::new("◀"))
+                                .on_hover_text("Previous (←)")
+                                .clicked()
+                            {
+                                nav_delta = -1;
+                            }
+                            ui.label(RichText::new(&idx_str).size(11.5).color(MUTED));
+                            if ui
+                                .add_enabled(self.photos.len() > 1, egui::Button::new("▶"))
+                                .on_hover_text("Next (→)")
+                                .clicked()
+                            {
+                                nav_delta = 1;
+                            }
+                            ui.separator();
+                            ui.label(RichText::new(&filename).strong().size(12.5).color(Color32::WHITE));
+                            ui.separator();
+                            if ui.small_button("−").on_hover_text("Zoom out (-)").clicked() {
+                                self.quick_zoom = (self.quick_zoom / 1.25).clamp(0.4, 8.0);
+                                if self.quick_zoom <= 1.0 {
+                                    self.quick_pan = Vec2::ZERO;
+                                }
+                            }
+                            let zoom_lbl = format!("{}%", (self.quick_zoom * 100.0).round());
+                            if ui.small_button(zoom_lbl).on_hover_text("Reset fit (0)").clicked() {
+                                self.quick_zoom = 1.0;
+                                self.quick_pan = Vec2::ZERO;
+                            }
+                            if ui.small_button("+").on_hover_text("Zoom in (+)").clicked() {
+                                self.quick_zoom = (self.quick_zoom * 1.25).clamp(0.4, 8.0);
+                            }
+                            if cur_photo.is_some() {
+                                ui.separator();
+                                if ui.small_button("↺").on_hover_text("Rotate CCW").clicked() {
+                                    self.rotate(3, ctx);
+                                }
+                                if ui.small_button("↻").on_hover_text("Rotate CW").clicked() {
+                                    self.rotate(1, ctx);
+                                }
+                                if toggle_chip(ui, if is_starred { "★" } else { "☆" }, is_starred, "Star (S)").clicked() {
+                                    self.toggle_star(ctx);
+                                }
+                            }
+                            ui.separator();
+                            if accent_button(ui, "✎ Edit in Studio").on_hover_text("Open full PhotoDeck Studio (E)").clicked() {
+                                open_studio_requested = true;
+                            }
+                            if ui.button("✕").on_hover_text("Close (Esc or click backdrop)").clicked() {
+                                close_requested = true;
+                            }
+                        });
+                    });
+            });
+
+        if nav_delta != 0 {
+            self.navigate(nav_delta, ctx);
+        }
+        if open_studio_requested {
+            self.enter_studio_from_quick(ctx);
+        } else if close_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     fn draw_toast(&mut self, ctx: &egui::Context) {
         if let Some((msg, until)) = &self.toast {
             if Instant::now() > *until {
@@ -2680,17 +3106,35 @@ impl PhotoDeckApp {
 }
 
 impl eframe::App for PhotoDeckApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.mode == ViewMode::QuickView {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            [13.0 / 255.0, 16.0 / 255.0, 22.0 / 255.0, 1.0]
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_quick_preload(ctx);
         self.poll_events(ctx);
-        self.thumbs.poll(ctx);
+        if self.mode != ViewMode::QuickView {
+            self.thumbs.poll(ctx);
+        }
         self.editor_media.poll(ctx);
         self.handle_shortcuts(ctx);
+
+        if self.mode == ViewMode::QuickView {
+            self.draw_quick_view(ctx);
+            self.draw_toast(ctx);
+            return;
+        }
 
         self.draw_topbar(ctx);
         self.draw_health_banner(ctx);
         match self.mode {
             ViewMode::Library => self.draw_library(ctx),
             ViewMode::Editor => self.draw_editor(ctx),
+            ViewMode::QuickView => {}
         }
         self.draw_modals(ctx);
         self.draw_toast(ctx);
