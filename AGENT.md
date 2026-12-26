@@ -68,10 +68,14 @@ crates/
 └── photodeck-wasm/              # wasm-bindgen bindings over photodeck-core for Mode 1 (Full Web)
     └── src/lib.rs               # WasmPhoto, render_thumb_jpeg, read_exif_json, sidecar helpers
 ui/
-└── web/                         # Zero-build ES-module browser UI (HTML + CSS + JS)
-    ├── index.html
-    ├── style.css
-    └── app.js
+└── web/                         # No-build Lit 2.8 ES modules (.mjs + import map), embedded in daemon & deployable statically
+    ├── index.html               # Import map + <tc-photodeck>
+    ├── photodeck.mjs            # Modern dark-studio LitElement UI (<tc-photodeck>)
+    ├── transport.mjs            # Dual backend: DaemonBackend (WS/HTTP) + WebLocalBackend (FSA / drag-drop)
+    ├── web-engine.mjs           # Auto-loads ./pkg/photodeck_wasm.js when present, Canvas 2D fallback otherwise
+    └── vendor/                  # Minimal Lit 2.8 ESM runtime (32 KB) for offline single-binary mode
+docs/
+└── FULL_WEB_WASM.md             # Step-by-step instructions to compile photodeck-wasm & deploy static Full-Web mode
 ```
 
 ### Hard Invariants (Do Not Break)
@@ -163,10 +167,9 @@ cargo build --release --bin photodeck-headless
 # Potato / Raspberry Pi / LAN media server preset (<64 MB RAM)
 ./target/release/photodeck-headless --bind 0.0.0.0 --port 4390 --max-ram-bases 3 --preview-px 1280 /mnt/photos
 
-# Build WASM bundle for Mode 1 (requires wasm32-unknown-unknown target + wasm-bindgen-cli)
-#   rustup target add wasm32-unknown-unknown   # or dnf install rust-std-static-wasm32-unknown-unknown
-#   cargo build --release --target wasm32-unknown-unknown -p photodeck-wasm
-#   wasm-bindgen --target web --out-dir ui/web/pkg target/wasm32-unknown-unknown/release/photodeck_wasm.wasm
+# Build WASM bundle for Mode 1 — see docs/FULL_WEB_WASM.md for full instructions:
+#   RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-unknown-unknown -p photodeck-wasm
+#   wasm-bindgen --target web --no-typescript --out-dir ui/web/pkg target/wasm32-unknown-unknown/release/photodeck_wasm.wasm
 ```
 
 CLI options:

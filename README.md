@@ -31,6 +31,7 @@ Then open **`http://127.0.0.1:4390`** in your browser.
 ## Architecture & Roadmap
 
 - [AGENT.md](AGENT.md) — Architecture, crate boundaries, JSON-RPC/HTTP API, performance model, and build instructions.
+- [docs/FULL_WEB_WASM.md](docs/FULL_WEB_WASM.md) — Step-by-step guide to compiling `photodeck-wasm` and running 100% static Full-Web mode.
 - [MILESTONES.md](MILESTONES.md) — Completed work and planned next iterations across Web, Desktop, and Potato Server modes.
 
 ## License

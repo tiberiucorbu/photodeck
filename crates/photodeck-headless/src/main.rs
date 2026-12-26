@@ -31,8 +31,16 @@ use crate::rpc::{dispatch_rpc, AppState};
 use crate::watcher::WatcherHandle;
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../../../ui/web/index.html");
-const EMBEDDED_STYLE_CSS: &str = include_str!("../../../ui/web/style.css");
-const EMBEDDED_APP_JS: &str = include_str!("../../../ui/web/app.js");
+const EMBEDDED_PHOTODECK_MJS: &str = include_str!("../../../ui/web/photodeck.mjs");
+const EMBEDDED_TRANSPORT_MJS: &str = include_str!("../../../ui/web/transport.mjs");
+const EMBEDDED_WEB_ENGINE_MJS: &str = include_str!("../../../ui/web/web-engine.mjs");
+const VENDOR_LIT_INDEX: &str = include_str!("../../../ui/web/vendor/lit/index.js");
+const VENDOR_LIT_HTML: &str = include_str!("../../../ui/web/vendor/lit-html/lit-html.js");
+const VENDOR_LIT_IS_SERVER: &str = include_str!("../../../ui/web/vendor/lit-html/is-server.js");
+const VENDOR_LIT_ELEMENT: &str = include_str!("../../../ui/web/vendor/lit-element/lit-element.js");
+const VENDOR_REACTIVE_EL: &str =
+    include_str!("../../../ui/web/vendor/reactive-element/reactive-element.js");
+const VENDOR_CSS_TAG: &str = include_str!("../../../ui/web/vendor/reactive-element/css-tag.js");
 
 #[derive(Parser, Debug)]
 #[command(
@@ -160,12 +168,19 @@ async fn main() {
         tracing::info!("serving browser-tab UI from disk: {}", ui_dir.display());
         app = app.fallback_service(ServeDir::new(ui_dir));
     } else {
-        tracing::info!("serving embedded single-binary browser-tab UI");
+        tracing::info!("serving embedded single-binary Lit browser-tab UI");
         app = app
-            .route("/", get(embedded_index))
-            .route("/index.html", get(embedded_index))
-            .route("/style.css", get(embedded_css))
-            .route("/app.js", get(embedded_js));
+            .route("/", get(|| serve_static("text/html; charset=utf-8", EMBEDDED_INDEX_HTML)))
+            .route("/index.html", get(|| serve_static("text/html; charset=utf-8", EMBEDDED_INDEX_HTML)))
+            .route("/photodeck.mjs", get(|| serve_static("text/javascript; charset=utf-8", EMBEDDED_PHOTODECK_MJS)))
+            .route("/transport.mjs", get(|| serve_static("text/javascript; charset=utf-8", EMBEDDED_TRANSPORT_MJS)))
+            .route("/web-engine.mjs", get(|| serve_static("text/javascript; charset=utf-8", EMBEDDED_WEB_ENGINE_MJS)))
+            .route("/vendor/lit/index.js", get(|| serve_static("text/javascript; charset=utf-8", VENDOR_LIT_INDEX)))
+            .route("/vendor/lit-html/lit-html.js", get(|| serve_static("text/javascript; charset=utf-8", VENDOR_LIT_HTML)))
+            .route("/vendor/lit-html/is-server.js", get(|| serve_static("text/javascript; charset=utf-8", VENDOR_LIT_IS_SERVER)))
+            .route("/vendor/lit-element/lit-element.js", get(|| serve_static("text/javascript; charset=utf-8", VENDOR_LIT_ELEMENT)))
+            .route("/vendor/reactive-element/reactive-element.js", get(|| serve_static("text/javascript; charset=utf-8", VENDOR_REACTIVE_EL)))
+            .route("/vendor/reactive-element/css-tag.js", get(|| serve_static("text/javascript; charset=utf-8", VENDOR_CSS_TAG)));
     }
 
     let addr: SocketAddr = format!("{}:{}", cli.bind, cli.port)
@@ -183,25 +198,8 @@ async fn main() {
     axum::serve(listener, app).await.expect("server error");
 }
 
-async fn embedded_index() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-        EMBEDDED_INDEX_HTML,
-    )
-}
-
-async fn embedded_css() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        EMBEDDED_STYLE_CSS,
-    )
-}
-
-async fn embedded_js() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        EMBEDDED_APP_JS,
-    )
+async fn serve_static(content_type: &'static str, body: &'static str) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, content_type)], body)
 }
 
 async fn http_rpc_handler(
